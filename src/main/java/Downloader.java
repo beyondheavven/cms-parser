@@ -22,13 +22,14 @@ public class Downloader {
 
     private static final Path REGISTRY_FILE = Paths.get("registry.json");
 
+    // Держим ссылку на логгер, чтобы настройки уровня не сбросились сборщиком мусора
+    private static final Logger COOKIE_LOGGER = Logger.getLogger("java.net.CookieManager");
+
     private static final Set<String> DOC_EXTENSIONS = Set.of(
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
             "rtf", "odt", "ods", "zip", "rar", "7z", "txt", "csv"
     );
 
-    // Держим ссылку на логгер, чтобы настройки уровня не сбросились сборщиком мусора
-    private static final Logger COOKIE_LOGGER = Logger.getLogger("java.net.CookieManager");
 
     /**
      * Инициализирует реестр, парсер и загрузчик и запускает консольное меню

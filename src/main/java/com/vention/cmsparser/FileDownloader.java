@@ -30,15 +30,21 @@ public class FileDownloader {
 
     private static final String USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
     private static final int MAX_RETRIES = 3;
+
     private static final long DOWNLOAD_DELAY_MS = 150;
 
     private static final Pattern CD_FILENAME_EXT_PATTERN = Pattern.compile("filename\\*=(?:UTF-8''|utf-8'')([^;\\r\\n]+)");
+
     private static final Pattern CD_FILENAME_PATTERN = Pattern.compile("filename=\"?([^\";\\r\\n]+)\"?");
 
     private final Path downloadRoot;
+
     private final Path tempDir;
+
     private final RegistryStore registry;
+
     private final HttpClient httpClient;
 
     /**
@@ -232,37 +238,6 @@ public class FileDownloader {
             }
             counter++;
         }
-    }
-
-    /**
-     * Исключение для постоянных HTTP-ошибок (4xx кроме 408/429), которые не имеет смысла повторять.
-     */
-    private static final class NonRetryableHttpException extends IOException {
-        NonRetryableHttpException(String message) {
-            super(message);
-        }
-    }
-
-    private record DownloadPayload(
-            String sha256,
-            long sizeBytes,
-            String contentType,
-            String contentDisposition
-    ) {
-    }
-
-    /**
-     * Итоговый статус обработки одного документа.
-     */
-    public enum Status {
-        /** Файл успешно скачан и сохранён как новый. */
-        DOWNLOADED,
-        /** Ссылка уже присутствовала в реестре, скачивание пропущено. */
-        SKIPPED_URL,
-        /** Найден дубликат по SHA-256, добавлен алиас без дублирования файла на диске. */
-        DUPLICATE_HASH,
-        /** Ошибка при скачивании или сохранении. */
-        FAILED
     }
 
     /**
