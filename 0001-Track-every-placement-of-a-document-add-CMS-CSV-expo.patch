@@ -1,0 +1,2266 @@
+From dc0f055fdf94fa8b7a2111c9d0e64ad020463a48 Mon Sep 17 00:00:00 2001
+From: Kiryl Kurzau <kkurzau@gmail.com>
+Date: Fri, 18 Dec 2026 11:22:06 +0300
+Subject: [PATCH 1/2] Track every placement of a document, add CMS CSV
+ export/import, integrity check and purge
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Placement: a document can be published in several tabs/items/campaigns; each place is
+  stored with its own CMS status and id (registry format v2, old registry migrates on load)
+- Scraper keeps the same file for every tab/item instead of only the first occurrence
+- Downloader records new placements for already known files (no re-download)
+- CSV export (UTF-8 BOM, ';') of placements for manual CMS entry and import of filled statuses
+- Integrity check of downloaded files with re-download of missing/corrupted ones
+- Menu item to delete all downloaded documents and clear the registry (confirm with УДАЛИТЬ)
+- CLI flags --export and --verify; unit tests
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016VFxzX93xJXqsNsB8VRgzi
+---
+ .gitignore                                    |   7 +-
+ src/main/java/Downloader.java                 |  33 +-
+ .../com/vention/cmsparser/CmsManifest.java    | 273 +++++++++++++++++
+ .../com/vention/cmsparser/ConsoleApp.java     | 281 ++++++++++++++++--
+ .../java/com/vention/cmsparser/CsvUtils.java  | 145 +++++++++
+ .../com/vention/cmsparser/DocumentRecord.java | 112 ++++++-
+ .../com/vention/cmsparser/FileDownloader.java | 164 ++++++++--
+ .../java/com/vention/cmsparser/Placement.java | 112 +++++++
+ .../com/vention/cmsparser/RecGovScraper.java  |  28 +-
+ .../com/vention/cmsparser/RegistryStore.java  | 236 ++++++++++++---
+ .../java/com/vention/cmsparser/Status.java    |   2 +
+ .../vention/cmsparser/CmsManifestTest.java    |  94 ++++++
+ .../vention/cmsparser/FileDownloaderTest.java |  74 +++++
+ .../cmsparser/RegistryPlacementsTest.java     | 145 +++++++++
+ 14 files changed, 1604 insertions(+), 102 deletions(-)
+ create mode 100644 src/main/java/com/vention/cmsparser/CmsManifest.java
+ create mode 100644 src/main/java/com/vention/cmsparser/CsvUtils.java
+ create mode 100644 src/main/java/com/vention/cmsparser/Placement.java
+ create mode 100644 src/test/java/com/vention/cmsparser/CmsManifestTest.java
+ create mode 100644 src/test/java/com/vention/cmsparser/FileDownloaderTest.java
+ create mode 100644 src/test/java/com/vention/cmsparser/RegistryPlacementsTest.java
+
+diff --git a/.gitignore b/.gitignore
+index 480bdf5..c208cdf 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -36,4 +36,9 @@ build/
+ .vscode/
+ 
+ ### Mac OS ###
+-.DS_Store
+\ No newline at end of file
++.DS_Store
++
++### cms-parser ###
++downloads/.tmp/
++registry.json.tmp
++cms-export/
+diff --git a/src/main/java/Downloader.java b/src/main/java/Downloader.java
+index af9d781..017629a 100644
+--- a/src/main/java/Downloader.java
++++ b/src/main/java/Downloader.java
+@@ -1,3 +1,4 @@
++import com.vention.cmsparser.CmsManifest;
+ import com.vention.cmsparser.ConsoleApp;
+ import com.vention.cmsparser.FileDownloader;
+ import com.vention.cmsparser.RecGovScraper;
+@@ -10,9 +11,15 @@ import java.util.logging.Level;
+ import java.util.logging.Logger;
+ 
+ /**
+- * Точка входа для управления парсером и загрузчиком документов ЦИК РБ:
+- * без аргументов запускает интерактивное консольное меню, с {@code --all} или {@code --limit=N}
+- * работает в пакетном режиме.
++ * Точка входа для управления парсером и загрузчиком документов ЦИК РБ.
++ *
++ * <p>Без аргументов запускает интерактивное консольное меню. Пакетные режимы:
++ * <ul>
++ *     <li>{@code --all} — скачать документы по всем кампаниям;</li>
++ *     <li>{@code --limit=N} — только по первым N кампаниям;</li>
++ *     <li>{@code --export} — выгрузить ожидающие загрузки в CMS документы в CSV ({@code cms-export/});</li>
++ *     <li>{@code --verify} — проверить целостность скачанных файлов (код выхода 1, если есть проблемы).</li>
++ * </ul>
+  */
+ public class Downloader {
+ 
+@@ -25,6 +32,8 @@ public class Downloader {
+     // Держим ссылку на логгер, чтобы настройки уровня не сбросились сборщиком мусора
+     private static final Logger COOKIE_LOGGER = Logger.getLogger("java.net.CookieManager");
+ 
++    private static final Path CMS_EXPORT_DIR = Paths.get("cms-export");
++
+     private static final Set<String> DOC_EXTENSIONS = Set.of(
+             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+             "rtf", "odt", "ods", "zip", "rar", "7z", "txt", "csv"
+@@ -40,13 +49,25 @@ public class Downloader {
+ 
+         RegistryStore registry = new RegistryStore(REGISTRY_FILE);
+         registry.load();
+-        System.out.printf("Загружен реестр (%d док.) из %s%n",
+-                registry.size(), REGISTRY_FILE.toAbsolutePath());
++        System.out.printf("Загружен реестр (%d файлов, %d размещений) из %s%n",
++                registry.size(), registry.placementCount(), REGISTRY_FILE.toAbsolutePath());
+ 
+         RecGovScraper scraper = new RecGovScraper(DOC_EXTENSIONS);
+         FileDownloader fileDownloader = new FileDownloader(DOWNLOAD_DIR, registry);
+-        ConsoleApp app = new ConsoleApp(TARGET_URL, registry, scraper, fileDownloader);
++        CmsManifest cmsManifest = new CmsManifest(registry, CMS_EXPORT_DIR);
++        ConsoleApp app = new ConsoleApp(TARGET_URL, registry, scraper, fileDownloader, cmsManifest);
+ 
++        if (hasFlag(args, "--export")) {
++            app.exportPending(null, "pending");
++            return;
++        }
++        if (hasFlag(args, "--verify")) {
++            int problems = app.verifyFiles(false);
++            if (problems > 0) {
++                System.exit(1);
++            }
++            return;
++        }
+         if (hasFlag(args, "--all")) {
+             app.downloadAll(-1);
+             return;
+diff --git a/src/main/java/com/vention/cmsparser/CmsManifest.java b/src/main/java/com/vention/cmsparser/CmsManifest.java
+new file mode 100644
+index 0000000..0d08c43
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/CmsManifest.java
+@@ -0,0 +1,273 @@
++package com.vention.cmsparser;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.LocalDateTime;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Optional;
++
++/**
++ * Передаёт документы в CMS через CSV-манифест, пока к API новой CMS нет доступа
++ * (CMS открывается только из корпоративной сети).
++ *
++ * <p>Одна строка CSV — одно размещение: документ в конкретной кампании, вкладке и пункте,
++ * то есть одна карточка, которую нужно завести в CMS. Как это работает:
++ * <ol>
++ *     <li>{@link #exportPlacements} выгружает размещения (обычно {@code PENDING}) в CSV с оригинальными
++ *     названиями со старого сайта и путём к файлу.</li>
++ *     <li>Оператор заводит документы в CMS и вписывает в CSV
++ *     {@code cmsStatus} ({@code UPLOADED}/{@code FAILED}) и {@code cmsId} (ID или ссылку в CMS).</li>
++ *     <li>{@link #importStatuses} читает CSV обратно и обновляет {@code registry.json}
++ *     по {@code placementId}, чтобы ничего не завести дважды.</li>
++ * </ol>
++ */
++public class CmsManifest {
++
++    static final String COL_PLACEMENT_ID = "placementId";
++    static final String COL_SHA256 = "sha256";
++    static final String COL_CMS_STATUS = "cmsStatus";
++    static final String COL_CMS_ID = "cmsId";
++
++    /** Порядок колонок в экспортируемом CSV. Колонки, которые заполняются вручную, — в начале. */
++    static final List<String> COLUMNS = List.of(
++            COL_PLACEMENT_ID,
++            COL_CMS_STATUS,
++            COL_CMS_ID,
++            "electionYear",
++            "electionDate",
++            "electionTitle",
++            "sectionTab",
++            "itemTitle",
++            "linkText",
++            "fileName",
++            "localPath",
++            "sizeBytes",
++            "contentType",
++            "sourceUrl",
++            "electionUrl",
++            COL_SHA256,
++            "downloadedAt"
++    );
++
++    private static final DateTimeFormatter FILE_TS = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss");
++
++    private final RegistryStore registry;
++    private final Path exportDir;
++
++    /**
++     * Создаёт сервис манифестов с папкой для экспортируемых CSV-файлов.
++     */
++    public CmsManifest(RegistryStore registry, Path exportDir) {
++        this.registry = registry;
++        this.exportDir = exportDir;
++    }
++
++    /**
++     * Возвращает папку, куда складываются CSV-файлы экспорта.
++     */
++    public Path getExportDir() {
++        return exportDir;
++    }
++
++    /**
++     * Выгружает размещения в новый CSV-файл в папке экспорта и возвращает путь к нему.
++     * Строки сгруппированы по кампаниям в порядке их появления в реестре.
++     *
++     * @param placements размещения для выгрузки
++     * @param label      короткая метка для имени файла (например, {@code pending} или {@code all})
++     */
++    public Path exportPlacements(List<RegistryStore.PlacedDocument> placements, String label) throws IOException {
++        Files.createDirectories(exportDir);
++        String safeLabel = UrlUtils.sanitizePathSegment(label == null || label.isBlank() ? "export" : label, 40);
++        Path file = exportDir.resolve("cms_" + safeLabel + "_" + LocalDateTime.now().format(FILE_TS) + ".csv");
++        writeCsv(file, groupByElection(placements));
++        return file;
++    }
++
++    /**
++     * Записывает размещения в CSV (UTF-8 с BOM, разделитель {@code ;}) — формат, который корректно открывается в Excel.
++     */
++    void writeCsv(Path file, List<RegistryStore.PlacedDocument> placements) throws IOException {
++        StringBuilder sb = new StringBuilder(CsvUtils.UTF8_BOM);
++        sb.append(CsvUtils.formatRow(COLUMNS, CsvUtils.DEFAULT_DELIMITER)).append("\r\n");
++        for (RegistryStore.PlacedDocument pd : placements) {
++            DocumentRecord d = pd.document();
++            Placement p = pd.placement();
++            List<String> row = List.of(
++                    p.id(),
++                    p.cmsStatus().name(),
++                    nz(p.cmsId()),
++                    nz(p.electionYear()),
++                    nz(p.electionDate()),
++                    nz(p.electionTitle()),
++                    nz(p.sectionTab()),
++                    nz(p.itemTitle()),
++                    nz(p.linkText()),
++                    nz(d.fileName()),
++                    nz(d.localPath()),
++                    Long.toString(d.sizeBytes()),
++                    nz(d.contentType()),
++                    nz(p.url()),
++                    nz(p.electionUrl()),
++                    nz(d.sha256()),
++                    d.downloadedAt() == null ? "" : d.downloadedAt().toString()
++            );
++            sb.append(CsvUtils.formatRow(row, CsvUtils.DEFAULT_DELIMITER)).append("\r\n");
++        }
++        Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
++    }
++
++    /**
++     * Читает заполненный CSV и обновляет статусы CMS в реестре. Колонки ищутся по заголовку,
++     * поэтому порядок колонок и лишние колонки не важны. Строка находится по {@code placementId};
++     * если такой колонки нет — по {@code sha256} (статус ставится всем размещениям файла).
++     * Реестр сохраняется, если были изменения.
++     */
++    public ImportResult importStatuses(Path csvFile) throws IOException {
++        String content = Files.readString(csvFile, StandardCharsets.UTF_8);
++        char delimiter = CsvUtils.detectDelimiter(content);
++        List<List<String>> rows = CsvUtils.parse(content, delimiter);
++        if (rows.isEmpty()) {
++            throw new IOException("CSV-файл пуст: " + csvFile);
++        }
++
++        Map<String, Integer> header = indexHeader(rows.getFirst());
++        Integer placementIdx = header.get(lower(COL_PLACEMENT_ID));
++        Integer shaIdx = header.get(lower(COL_SHA256));
++        Integer statusIdx = header.get(lower(COL_CMS_STATUS));
++        Integer idIdx = header.get(lower(COL_CMS_ID));
++        if (statusIdx == null || (placementIdx == null && shaIdx == null)) {
++            throw new IOException("В CSV нужны колонки '" + COL_CMS_STATUS + "' и '"
++                    + COL_PLACEMENT_ID + "' (или '" + COL_SHA256 + "')");
++        }
++
++        int updated = 0;
++        int unchanged = 0;
++        List<String> unknownKeys = new ArrayList<>();
++        List<String> invalidRows = new ArrayList<>();
++
++        for (int r = 1; r < rows.size(); r++) {
++            List<String> row = rows.get(r);
++            String placementId = placementIdx == null ? "" : cell(row, placementIdx);
++            String sha = shaIdx == null ? "" : cell(row, shaIdx);
++            String rawStatus = cell(row, statusIdx);
++            String cmsId = idIdx == null ? "" : cell(row, idIdx);
++            int lineNo = r + 1;
++
++            if (placementId.isEmpty() && sha.isEmpty()) {
++                if (!rawStatus.isEmpty() || !cmsId.isEmpty()) {
++                    invalidRows.add("строка " + lineNo + ": нет placementId/sha256");
++                }
++                continue;
++            }
++            CmsStatus status = parseStatus(rawStatus);
++            if (status == null) {
++                invalidRows.add("строка " + lineNo + ": неизвестный статус '" + rawStatus + "'");
++                continue;
++            }
++
++            if (!placementId.isEmpty()) {
++                Optional<Placement> existing = registry.findByPlacementId(placementId)
++                        .flatMap(d -> d.placements().stream().filter(p -> p.id().equals(placementId)).findFirst());
++                if (existing.isEmpty()) {
++                    unknownKeys.add(placementId);
++                    continue;
++                }
++                String newCmsId = cmsId.isEmpty() ? existing.get().cmsId() : cmsId;
++                if (status == existing.get().cmsStatus() && sameText(newCmsId, existing.get().cmsId())) {
++                    unchanged++;
++                    continue;
++                }
++                registry.updatePlacementCmsStatus(placementId, status, newCmsId);
++                updated++;
++            } else {
++                Optional<DocumentRecord> existing = registry.findBySha256(sha);
++                if (existing.isEmpty()) {
++                    unknownKeys.add(sha);
++                    continue;
++                }
++                String newCmsId = cmsId.isEmpty() ? existing.get().cmsId() : cmsId;
++                boolean same = existing.get().placements().stream()
++                        .allMatch(p -> p.cmsStatus() == status && sameText(p.cmsId(), newCmsId));
++                if (same) {
++                    unchanged++;
++                    continue;
++                }
++                registry.updateCmsStatus(sha, status, newCmsId);
++                updated++;
++            }
++        }
++
++        if (updated > 0) {
++            registry.save();
++        }
++        return new ImportResult(updated, unchanged, unknownKeys, invalidRows);
++    }
++
++    /**
++     * Разбирает статус из CSV без учёта регистра; пустое значение считается {@code PENDING}.
++     */
++    static CmsStatus parseStatus(String raw) {
++        if (raw == null || raw.isBlank()) {
++            return CmsStatus.PENDING;
++        }
++        try {
++            return CmsStatus.valueOf(raw.trim().toUpperCase(Locale.ROOT));
++        } catch (IllegalArgumentException e) {
++            return null;
++        }
++    }
++
++    private static List<RegistryStore.PlacedDocument> groupByElection(List<RegistryStore.PlacedDocument> placements) {
++        Map<String, List<RegistryStore.PlacedDocument>> grouped = new LinkedHashMap<>();
++        for (RegistryStore.PlacedDocument pd : placements) {
++            grouped.computeIfAbsent(nz(pd.placement().electionUrl()), k -> new ArrayList<>()).add(pd);
++        }
++        List<RegistryStore.PlacedDocument> result = new ArrayList<>(placements.size());
++        grouped.values().forEach(result::addAll);
++        return result;
++    }
++
++    private static Map<String, Integer> indexHeader(List<String> headerRow) {
++        Map<String, Integer> index = new HashMap<>();
++        for (int i = 0; i < headerRow.size(); i++) {
++            index.putIfAbsent(lower(headerRow.get(i).trim()), i);
++        }
++        return index;
++    }
++
++    private static String cell(List<String> row, int idx) {
++        return idx < row.size() && row.get(idx) != null ? row.get(idx).trim() : "";
++    }
++
++    private static boolean sameText(String a, String b) {
++        return nz(a).equals(nz(b));
++    }
++
++    private static String lower(String s) {
++        return s.toLowerCase(Locale.ROOT);
++    }
++
++    private static String nz(String value) {
++        return value == null ? "" : value;
++    }
++
++    /**
++     * Итог импорта статусов из CSV.
++     *
++     * @param updated     сколько строк изменили реестр
++     * @param unchanged   сколько строк совпали с реестром
++     * @param unknownKeys placementId/sha256, которых нет в реестре
++     * @param invalidRows описания строк с ошибками
++     */
++    public record ImportResult(int updated, int unchanged, List<String> unknownKeys, List<String> invalidRows) {
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/ConsoleApp.java b/src/main/java/com/vention/cmsparser/ConsoleApp.java
+index dd91c62..a6226df 100644
+--- a/src/main/java/com/vention/cmsparser/ConsoleApp.java
++++ b/src/main/java/com/vention/cmsparser/ConsoleApp.java
+@@ -5,16 +5,20 @@ import java.io.IOException;
+ import java.io.InputStreamReader;
+ import java.io.PrintStream;
+ import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
+ import java.util.ArrayList;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Optional;
+ import java.util.Set;
+ import java.util.stream.Collectors;
+ 
+ /**
+  * Интерактивное консольное меню для просмотра скачанных и доступных выборов,
+- * проверки ссылок и запуска выборочного или полного скачивания документов.
++ * запуска выборочного или полного скачивания документов, экспорта/импорта CSV для CMS,
++ * проверки целостности файлов и полной очистки загрузок.
+  */
+ public class ConsoleApp {
+ 
+@@ -22,6 +26,7 @@ public class ConsoleApp {
+     private final RegistryStore registry;
+     private final RecGovScraper scraper;
+     private final FileDownloader fileDownloader;
++    private final CmsManifest cmsManifest;
+     private final BufferedReader in;
+     private final PrintStream out;
+ 
+@@ -34,13 +39,15 @@ public class ConsoleApp {
+             String targetUrl,
+             RegistryStore registry,
+             RecGovScraper scraper,
+-            FileDownloader fileDownloader
++            FileDownloader fileDownloader,
++            CmsManifest cmsManifest
+     ) {
+         this(
+                 targetUrl,
+                 registry,
+                 scraper,
+                 fileDownloader,
++                cmsManifest,
+                 new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
+                 System.out
+         );
+@@ -54,6 +61,7 @@ public class ConsoleApp {
+             RegistryStore registry,
+             RecGovScraper scraper,
+             FileDownloader fileDownloader,
++            CmsManifest cmsManifest,
+             BufferedReader in,
+             PrintStream out
+     ) {
+@@ -61,6 +69,7 @@ public class ConsoleApp {
+         this.registry = registry;
+         this.scraper = scraper;
+         this.fileDownloader = fileDownloader;
++        this.cmsManifest = cmsManifest;
+         this.in = in;
+         this.out = out;
+     }
+@@ -82,11 +91,15 @@ public class ConsoleApp {
+                     case "3" -> downloadSelectedElections();
+                     case "4" -> downloadAll(-1);
+                     case "5" -> showRegistryStats();
++                    case "6" -> exportForCmsInteractive();
++                    case "7" -> importCmsStatusesInteractive();
++                    case "8" -> verifyFiles(true);
++                    case "9" -> purgeAllInteractive();
+                     case "0" -> {
+                         out.println("Выход.");
+                         return;
+                     }
+-                    default -> out.println("Неизвестная команда. Введите цифру от 0 до 5.");
++                    default -> out.println("Неизвестная команда. Введите цифру от 0 до 9.");
+                 }
+             } catch (Exception e) {
+                 System.err.printf("[ERROR] Ошибка выполнения команды: %s%n", e.getMessage());
+@@ -109,14 +122,19 @@ public class ConsoleApp {
+     private void printMenu() {
+         out.println();
+         out.println("============================================================");
+-        out.printf("Управление загрузчиком ЦИК РБ | В реестре: %d | Ожидают CMS: %d%n",
+-                registry.size(), registry.getPendingForCms().size());
++        out.printf("Управление загрузчиком ЦИК РБ | Файлов: %d | Размещений: %d | Ожидают CMS: %d%n",
++                registry.size(), registry.placementCount(),
++                registry.getPlacements(null, CmsStatus.PENDING).size());
+         out.println("============================================================");
+         out.println("1. Посмотреть, по каким выборам уже скачаны документы");
+         out.println("2. Посмотреть список выборов на сайте (что можно скачать)");
+         out.println("3. Скачать документы по выбранным кампаниям (по номеру)");
+         out.println("4. Скачать документы по ВСЕМ выборам");
+         out.println("5. Подробная статистика реестра (для CMS)");
++        out.println("6. Экспорт документов для CMS в CSV");
++        out.println("7. Импорт статусов CMS из заполненного CSV");
++        out.println("8. Проверить целостность скачанных файлов (и восстановить битые)");
++        out.println("9. Удалить ВСЕ скачанные документы и очистить реестр");
+         out.println("0. Выход");
+     }
+ 
+@@ -156,17 +174,19 @@ public class ConsoleApp {
+         }
+ 
+         RegistryStore.ElectionSummary selected = summaries.get(idx);
+-        List<DocumentRecord> docs = registry.getDocumentsByElectionUrl(selected.electionUrl());
++        List<RegistryStore.PlacedDocument> docs = registry.getDocumentsByElectionUrl(selected.electionUrl());
+         out.printf("%nДокументы кампании [%s] %s (%d шт.):%n",
+                 safeText(selected.electionYear(), "-"), selected.electionTitle(), docs.size());
+         for (int i = 0; i < docs.size(); i++) {
+-            DocumentRecord d = docs.get(i);
+-            out.printf("  %3d. [%s] (%s) %s — %s%n",
++            RegistryStore.PlacedDocument pd = docs.get(i);
++            Placement p = pd.placement();
++            out.printf("  %3d. [%s] (%s / %s) %s — %s%n",
+                     i + 1,
+-                    d.cmsStatus(),
+-                    safeText(d.sectionTab(), "Основное"),
+-                    d.fileName(),
+-                    formatSize(d.sizeBytes()));
++                    p.cmsStatus(),
++                    safeText(p.sectionTab(), "Основное"),
++                    safeText(p.itemTitle(), "-"),
++                    safeText(p.linkText(), pd.document().fileName()),
++                    formatSize(pd.document().sizeBytes()));
+         }
+     }
+ 
+@@ -249,20 +269,212 @@ public class ConsoleApp {
+      */
+     private void showRegistryStats() {
+         List<DocumentRecord> all = registry.getAllDocuments();
+-        long pending = all.stream().filter(d -> d.cmsStatus() == CmsStatus.PENDING).count();
+-        long uploaded = all.stream().filter(d -> d.cmsStatus() == CmsStatus.UPLOADED).count();
+-        long failed = all.stream().filter(d -> d.cmsStatus() == CmsStatus.FAILED).count();
+         long totalBytes = all.stream().mapToLong(DocumentRecord::sizeBytes).sum();
+         long aliasCount = all.stream().mapToLong(d -> d.aliasUrls().size()).sum();
++        long multiPlaced = all.stream().filter(d -> d.placements().size() > 1).count();
+ 
+         out.println("\n--- Статистика реестра (registry.json) ---");
+-        out.println("Уникальных документов: " + all.size());
+-        out.println("Суммарный размер:      " + formatSize(totalBytes));
+-        out.println("Дублей по ссылкам:     " + aliasCount + " (сохранены как aliasUrls)");
+-        out.println("Кампаний в реестре:    " + registry.getElectionSummaries().size());
+-        out.println("CMS PENDING:           " + pending);
+-        out.println("CMS UPLOADED:          " + uploaded);
+-        out.println("CMS FAILED:            " + failed);
++        out.println("Уникальных файлов:          " + all.size());
++        out.println("Размещений (карточек CMS):  " + registry.placementCount());
++        out.println("Файлов в нескольких местах: " + multiPlaced);
++        out.println("Суммарный размер:           " + formatSize(totalBytes));
++        out.println("Дублей по ссылкам:          " + aliasCount + " (сохранены как aliasUrls)");
++        out.println("Кампаний в реестре:         " + registry.getElectionSummaries().size());
++        out.println("CMS PENDING (размещений):   " + registry.getPlacements(null, CmsStatus.PENDING).size());
++        out.println("CMS UPLOADED (размещений):  " + registry.getPlacements(null, CmsStatus.UPLOADED).size());
++        out.println("CMS FAILED (размещений):    " + registry.getPlacements(null, CmsStatus.FAILED).size());
++    }
++
++    /**
++     * Выгружает размещения в CSV для заведения в CMS: все ожидающие или только по одной кампании.
++     */
++    private void exportForCmsInteractive() throws IOException {
++        List<RegistryStore.ElectionSummary> summaries = registry.getElectionSummaries();
++        if (summaries.isEmpty()) {
++            out.println("\nРеестр пуст — экспортировать нечего.");
++            return;
++        }
++        out.println("\nЧто выгрузить?");
++        out.println("  1. Все ожидающие (PENDING) и с ошибкой (FAILED)");
++        out.println("  2. Ожидающие по одной кампании");
++        out.println("  3. Вообще всё (включая уже UPLOADED)");
++        String mode = readLine("Выбор (Enter — отмена): ");
++        if (mode == null || mode.isBlank()) {
++            return;
++        }
++        switch (mode.trim()) {
++            case "1" -> exportPending(null, "pending");
++            case "2" -> {
++                for (int i = 0; i < summaries.size(); i++) {
++                    RegistryStore.ElectionSummary s = summaries.get(i);
++                    out.printf("%2d. [%s] %s — ожидают: %d%n",
++                            i + 1, safeText(s.electionYear(), "-"), s.electionTitle(), s.pendingCount() + s.failedCount());
++                }
++                int idx = parseSingleIndex(safeText(readLine("Номер кампании: "), ""), summaries.size());
++                if (idx == -1) {
++                    out.println("Некорректный номер.");
++                    return;
++                }
++                RegistryStore.ElectionSummary s = summaries.get(idx);
++                exportPending(s.electionUrl(), s.electionYear() + "_" + UrlUtils.extractFileNameFromUrl(s.electionUrl()));
++            }
++            case "3" -> {
++                Path file = cmsManifest.exportPlacements(registry.getPlacements(null), "all");
++                out.printf("Выгружено размещений: %d -> %s%n", registry.placementCount(), file.toAbsolutePath());
++            }
++            default -> out.println("Неизвестный вариант.");
++        }
++    }
++
++    /**
++     * Выгружает ожидающие (PENDING/FAILED) размещения в CSV без вопросов; используется и из CLI ({@code --export}).
++     *
++     * @param electionUrl кампания или {@code null} для всех
++     */
++    public void exportPending(String electionUrl, String label) throws IOException {
++        List<RegistryStore.PlacedDocument> toExport =
++                registry.getPlacements(electionUrl, CmsStatus.PENDING, CmsStatus.FAILED);
++        if (toExport.isEmpty()) {
++            out.println("Нет документов, ожидающих загрузки в CMS.");
++            return;
++        }
++        Path file = cmsManifest.exportPlacements(toExport, label);
++        out.printf("Выгружено размещений: %d -> %s%n", toExport.size(), file.toAbsolutePath());
++        out.println("Заполните колонки cmsStatus (UPLOADED/FAILED) и cmsId, затем выполните импорт (пункт 7).");
++    }
++
++    /**
++     * Импортирует статусы CMS из заполненного CSV-файла.
++     */
++    private void importCmsStatusesInteractive() throws IOException {
++        Optional<Path> latest = findLatestExport();
++        String prompt = latest
++                .map(p -> "Путь к CSV (Enter — последний экспорт " + p.getFileName() + "): ")
++                .orElse("Путь к CSV: ");
++        String input = readLine(prompt);
++        if (input == null) {
++            return;
++        }
++        Path file;
++        if (input.isBlank()) {
++            if (latest.isEmpty()) {
++                out.println("Путь не указан.");
++                return;
++            }
++            file = latest.get();
++        } else {
++            file = Path.of(input.trim().replace("\"", ""));
++        }
++        if (!Files.isRegularFile(file)) {
++            out.println("Файл не найден: " + file.toAbsolutePath());
++            return;
++        }
++        CmsManifest.ImportResult result = cmsManifest.importStatuses(file);
++        out.println("\n--- Импорт статусов CMS ---");
++        out.println("Обновлено:            " + result.updated());
++        out.println("Без изменений:        " + result.unchanged());
++        out.println("Не найдено в реестре: " + result.unknownKeys().size());
++        out.println("Строк с ошибками:     " + result.invalidRows().size());
++        result.invalidRows().stream().limit(20).forEach(r -> out.println("  " + r));
++        result.unknownKeys().stream().limit(20).forEach(k -> out.println("  неизвестный ключ: " + k));
++    }
++
++    /**
++     * Проверяет, что все файлы из реестра лежат на диске и не повреждены; по желанию перекачивает проблемные.
++     *
++     * @param interactive спрашивать ли про восстановление
++     * @return количество проблемных файлов, оставшихся после проверки
++     */
++    public int verifyFiles(boolean interactive) throws IOException {
++        List<DocumentRecord> all = registry.getAllDocuments();
++        out.printf("%nПроверяю %d файлов...%n", all.size());
++        List<DocumentRecord> broken = new ArrayList<>();
++        for (DocumentRecord d : all) {
++            Optional<String> problem = fileDownloader.verify(d);
++            if (problem.isPresent()) {
++                broken.add(d);
++                out.printf("  [ПРОБЛЕМА] %s — %s%n", d.localPath(), problem.get());
++            }
++        }
++        if (broken.isEmpty()) {
++            out.println("Все файлы на месте и совпадают с реестром.");
++            return 0;
++        }
++        out.printf("Проблемных файлов: %d из %d%n", broken.size(), all.size());
++        if (!interactive) {
++            return broken.size();
++        }
++        String answer = readLine("Перекачать проблемные файлы с сайта? (y/N): ");
++        if (answer == null || !answer.trim().equalsIgnoreCase("y")) {
++            return broken.size();
++        }
++        int left = 0;
++        for (DocumentRecord d : broken) {
++            FileDownloader.DownloadOutcome outcome = fileDownloader.restore(d);
++            if (outcome.status() == Status.DOWNLOADED) {
++                out.printf("  [OK] %s%n", d.localPath());
++            } else {
++                left++;
++                System.err.printf("  [FAIL] %s: %s%n", d.localPath(), outcome.detail());
++            }
++        }
++        out.printf("Восстановлено: %d, осталось проблемных: %d%n", broken.size() - left, left);
++        return left;
++    }
++
++    /**
++     * Удаляет все скачанные файлы и очищает реестр после явного подтверждения словом УДАЛИТЬ.
++     */
++    private void purgeAllInteractive() throws IOException {
++        int uploaded = registry.getPlacements(null, CmsStatus.UPLOADED).size();
++        out.println("\n!!! ВНИМАНИЕ !!!");
++        out.printf("Будут безвозвратно удалены все файлы в %s (%d док., %s)%n",
++                fileDownloader.getDownloadRoot(),
++                registry.size(),
++                formatSize(registry.getAllDocuments().stream().mapToLong(DocumentRecord::sizeBytes).sum()));
++        out.println("и очищен registry.json — вместе со статусами загрузки в CMS.");
++        if (uploaded > 0) {
++            out.printf("В реестре %d размещений уже отмечены как UPLOADED — эта информация будет потеряна.%n", uploaded);
++            out.println("Рекомендуется сначала сделать экспорт (пункт 6, вариант 3).");
++        }
++        String confirm = readLine("Для подтверждения введите УДАЛИТЬ: ");
++        if (confirm == null || !"УДАЛИТЬ".equals(confirm.trim())) {
++            out.println("Отменено, ничего не удалено.");
++            return;
++        }
++        FileDownloader.PurgeResult result = purgeAll();
++        out.printf("Удалено файлов: %d (%s). Реестр очищен.%n",
++                result.deletedFiles(), formatSize(result.deletedBytes()));
++    }
++
++    /**
++     * Удаляет все скачанные файлы и очищает реестр без подтверждения.
++     */
++    public FileDownloader.PurgeResult purgeAll() throws IOException {
++        FileDownloader.PurgeResult result = fileDownloader.purgeAllDownloads();
++        registry.clear();
++        registry.save();
++        return result;
++    }
++
++    private Optional<Path> findLatestExport() {
++        Path dir = cmsManifest.getExportDir();
++        if (!Files.isDirectory(dir)) {
++            return Optional.empty();
++        }
++        try (var files = Files.list(dir)) {
++            return files
++                    .filter(f -> f.getFileName().toString().endsWith(".csv"))
++                    .max((a, b) -> {
++                        try {
++                            return Files.getLastModifiedTime(a).compareTo(Files.getLastModifiedTime(b));
++                        } catch (IOException e) {
++                            return 0;
++                        }
++                    });
++        } catch (IOException e) {
++            return Optional.empty();
++        }
+     }
+ 
+     /**
+@@ -274,7 +486,9 @@ public class ConsoleApp {
+         int downloaded = 0;
+         int skippedByUrl = 0;
+         int duplicateByHash = 0;
++        int placementsAdded = 0;
+         int failed = 0;
++        List<String> failedUrls = new ArrayList<>();
+ 
+         for (int i = 0; i < elections.size(); i++) {
+             RecGovScraper.ElectionInfo election = elections.get(i);
+@@ -305,16 +519,29 @@ public class ConsoleApp {
+                         out.printf("  [NEW] %s -> %s%n", doc.url(), outcome.detail());
+                     }
+                     case SKIPPED_URL -> skippedByUrl++;
++                    case PLACEMENT_ADDED -> {
++                        placementsAdded++;
++                        out.printf("  [+МЕСТО] (%s / %s) %s%n",
++                                safeText(doc.sectionTab(), "Основное"), safeText(doc.itemTitle(), "-"), outcome.detail());
++                    }
+                     case DUPLICATE_HASH -> {
+                         duplicateByHash++;
+                         out.printf("  [DUP SHA-256] %s (совпадает с %s)%n", doc.url(), outcome.detail());
+                     }
+                     case FAILED -> {
+                         failed++;
++                        failedUrls.add(doc.url() + " — " + outcome.detail());
+                         System.err.printf("  [FAIL] %s: %s%n", doc.url(), outcome.detail());
+                     }
+                 }
+             }
++
++            // Новые размещения копятся в памяти — сохраняем реестр один раз на кампанию
++            try {
++                registry.saveIfDirty();
++            } catch (IOException e) {
++                System.err.printf("  [ERROR] Не удалось сохранить реестр: %s%n", e.getMessage());
++            }
+         }
+ 
+         out.println("\n=== Итоги выполнения ===");
+@@ -323,9 +550,15 @@ public class ConsoleApp {
+         out.println("Скачано новых файлов:     " + downloaded);
+         out.println("Пропущено (известный URL): " + skippedByUrl);
+         out.println("Дубликатов (SHA-256):     " + duplicateByHash);
++        out.println("Новых мест публикации:    " + placementsAdded);
+         out.println("Ошибок скачивания:        " + failed);
+-        out.println("Всего в реестре:          " + registry.size());
+-        out.println("Ожидают загрузки в CMS:   " + registry.getPendingForCms().size());
++        out.println("Файлов в реестре:         " + registry.size());
++        out.println("Размещений в реестре:     " + registry.placementCount());
++        out.println("Ожидают загрузки в CMS:   " + registry.getPlacements(null, CmsStatus.PENDING).size());
++        if (!failedUrls.isEmpty()) {
++            out.println("\nНе скачались (повторный запуск попробует их снова):");
++            failedUrls.forEach(f -> out.println("  " + f));
++        }
+     }
+ 
+     /**
+diff --git a/src/main/java/com/vention/cmsparser/CsvUtils.java b/src/main/java/com/vention/cmsparser/CsvUtils.java
+new file mode 100644
+index 0000000..5c67b9a
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/CsvUtils.java
+@@ -0,0 +1,145 @@
++package com.vention.cmsparser;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Минимальная реализация чтения/записи CSV (RFC 4180) без внешних зависимостей.
++ * Поддерживает кавычки, экранирование {@code ""} и переводы строк внутри полей.
++ */
++final class CsvUtils {
++
++    /** Разделитель по умолчанию: русская локаль Excel открывает такой CSV без мастера импорта. */
++    static final char DEFAULT_DELIMITER = ';';
++
++    /** BOM нужен, чтобы Excel распознал кодировку UTF-8 и не испортил кириллицу. */
++    static final String UTF8_BOM = "\uFEFF";
++
++    private CsvUtils() {
++    }
++
++    /**
++     * Формирует одну строку CSV из значений, при необходимости заключая их в кавычки.
++     */
++    static String formatRow(List<String> values, char delimiter) {
++        StringBuilder sb = new StringBuilder();
++        for (int i = 0; i < values.size(); i++) {
++            if (i > 0) {
++                sb.append(delimiter);
++            }
++            sb.append(escape(values.get(i), delimiter));
++        }
++        return sb.toString();
++    }
++
++    /**
++     * Экранирует значение поля: кавычки удваиваются, поле с разделителем/кавычкой/переводом строки берётся в кавычки.
++     */
++    static String escape(String value, char delimiter) {
++        if (value == null) {
++            return "";
++        }
++        boolean needsQuotes = value.indexOf(delimiter) >= 0
++                || value.indexOf('"') >= 0
++                || value.indexOf('\n') >= 0
++                || value.indexOf('\r') >= 0
++                || (!value.isEmpty() && (Character.isWhitespace(value.charAt(0))
++                || Character.isWhitespace(value.charAt(value.length() - 1))));
++        if (!needsQuotes) {
++            return value;
++        }
++        return '"' + value.replace("\"", "\"\"") + '"';
++    }
++
++    /**
++     * Разбирает полный текст CSV в список строк (каждая строка — список полей).
++     * Пустые строки пропускаются, ведущий BOM удаляется.
++     */
++    static List<List<String>> parse(String content, char delimiter) {
++        List<List<String>> rows = new ArrayList<>();
++        if (content == null || content.isEmpty()) {
++            return rows;
++        }
++        String text = content.startsWith(UTF8_BOM) ? content.substring(1) : content;
++
++        List<String> row = new ArrayList<>();
++        StringBuilder field = new StringBuilder();
++        boolean inQuotes = false;
++        boolean fieldStarted = false;
++
++        for (int i = 0; i < text.length(); i++) {
++            char c = text.charAt(i);
++            if (inQuotes) {
++                if (c == '"') {
++                    if (i + 1 < text.length() && text.charAt(i + 1) == '"') {
++                        field.append('"');
++                        i++;
++                    } else {
++                        inQuotes = false;
++                    }
++                } else {
++                    field.append(c);
++                }
++                continue;
++            }
++
++            if (c == '"' && field.isEmpty()) {
++                inQuotes = true;
++                fieldStarted = true;
++            } else if (c == delimiter) {
++                row.add(field.toString());
++                field.setLength(0);
++                fieldStarted = true;
++            } else if (c == '\r' || c == '\n') {
++                if (c == '\r' && i + 1 < text.length() && text.charAt(i + 1) == '\n') {
++                    i++;
++                }
++                addRowIfNotEmpty(rows, row, field, fieldStarted);
++                row = new ArrayList<>();
++                field.setLength(0);
++                fieldStarted = false;
++            } else {
++                field.append(c);
++                fieldStarted = true;
++            }
++        }
++        addRowIfNotEmpty(rows, row, field, fieldStarted);
++        return rows;
++    }
++
++    /**
++     * Определяет разделитель по строке заголовка: Excel при пересохранении может заменить {@code ;} на {@code ,} или табуляцию.
++     */
++    static char detectDelimiter(String content) {
++        String text = content.startsWith(UTF8_BOM) ? content.substring(1) : content;
++        int lineEnd = text.indexOf('\n');
++        String header = lineEnd >= 0 ? text.substring(0, lineEnd) : text;
++        int semicolons = count(header, ';');
++        int commas = count(header, ',');
++        int tabs = count(header, '\t');
++        if (tabs > semicolons && tabs > commas) {
++            return '\t';
++        }
++        if (commas > semicolons) {
++            return ',';
++        }
++        return DEFAULT_DELIMITER;
++    }
++
++    private static int count(String s, char c) {
++        int n = 0;
++        for (int i = 0; i < s.length(); i++) {
++            if (s.charAt(i) == c) {
++                n++;
++            }
++        }
++        return n;
++    }
++
++    private static void addRowIfNotEmpty(List<List<String>> rows, List<String> row, StringBuilder field, boolean fieldStarted) {
++        if (fieldStarted || !field.isEmpty() || !row.isEmpty()) {
++            row.add(field.toString());
++            rows.add(row);
++        }
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/DocumentRecord.java b/src/main/java/com/vention/cmsparser/DocumentRecord.java
+index dcae79d..26a4914 100644
+--- a/src/main/java/com/vention/cmsparser/DocumentRecord.java
++++ b/src/main/java/com/vention/cmsparser/DocumentRecord.java
+@@ -7,8 +7,15 @@ import java.util.ArrayList;
+ import java.util.List;
+ 
+ /**
+- * Запись метаданных документа в файле {@code registry.json} для проверки дубликатов
+- * и последующей загрузки в CMS.
++ * Запись метаданных уникального файла (по SHA-256) в {@code registry.json}.
++ *
++ * <p>Поля {@code election*}, {@code sectionTab}, {@code itemTitle}, {@code linkText} описывают место,
++ * где файл был найден впервые. Полный список мест публикации хранится в {@link #placements()}:
++ * один файл может быть опубликован в нескольких вкладках и кампаниях, и в CMS он должен появиться в каждой из них.
++ *
++ * <p>{@code cmsStatus} верхнего уровня — сводный статус по всем размещениям:
++ * {@code UPLOADED}, если заведены все; {@code FAILED}, если хотя бы одно с ошибкой; иначе {@code PENDING}.
++ * {@code cmsId} верхнего уровня повторяет ID первого размещения.
+  */
+ @JsonIgnoreProperties(ignoreUnknown = true)
+ public record DocumentRecord(
+@@ -28,13 +35,46 @@ public record DocumentRecord(
+         Instant downloadedAt,
+         CmsStatus cmsStatus,
+         String cmsId,
+-        List<String> aliasUrls
++        List<String> aliasUrls,
++        List<Placement> placements
+ ) {
+     /**
+-     * Нормализует список альтернативных ссылок в неизменяемую коллекцию.
++     * Нормализует коллекции и мигрирует старые записи без {@code placements}:
++     * для них создаётся одно размещение из полей верхнего уровня с сохранением статуса CMS.
+      */
+     public DocumentRecord {
+         aliasUrls = aliasUrls == null ? List.of() : List.copyOf(aliasUrls);
++        if (placements == null || placements.isEmpty()) {
++            placements = List.of(new Placement(
++                    null, url, electionYear, electionDate, electionTitle, electionUrl,
++                    sectionTab, itemTitle, linkText,
++                    cmsStatus == null ? CmsStatus.PENDING : cmsStatus, cmsId
++            ));
++        } else {
++            placements = List.copyOf(placements);
++        }
++        cmsStatus = aggregateStatus(placements);
++        cmsId = placements.getFirst().cmsId();
++    }
++
++    /**
++     * Создаёт запись для только что скачанного файла с единственным (первым) размещением.
++     */
++    public static DocumentRecord newDownloaded(
++            Placement first,
++            String sha256,
++            long sizeBytes,
++            String contentType,
++            String fileName,
++            String localPath,
++            Instant downloadedAt
++    ) {
++        return new DocumentRecord(
++                first.url(), sha256, sizeBytes, contentType, fileName, localPath,
++                first.electionYear(), first.electionDate(), first.electionTitle(), first.electionUrl(),
++                first.sectionTab(), first.itemTitle(), first.linkText(),
++                downloadedAt, CmsStatus.PENDING, null, List.of(), List.of(first)
++        );
+     }
+ 
+     /**
+@@ -47,23 +87,71 @@ public record DocumentRecord(
+         }
+         List<String> updated = new ArrayList<>(aliasUrls);
+         updated.add(aliasUrl);
+-        return new DocumentRecord(
+-                url, sha256, sizeBytes, contentType, fileName, localPath,
+-                electionYear, electionDate, electionTitle, electionUrl,
+-                sectionTab, itemTitle, linkText, downloadedAt,
+-                cmsStatus, cmsId, updated
+-        );
++        return copy(updated, placements);
+     }
+ 
+     /**
+-     * Возвращает копию записи с обновлённым статусом загрузки в CMS и идентификатором в CMS.
++     * Возвращает копию с новым размещением или {@code this}, если такое место уже известно.
++     */
++    public DocumentRecord withAddedPlacement(Placement placement) {
++        if (placement == null || hasPlacement(placement.id())) {
++            return this;
++        }
++        List<Placement> updated = new ArrayList<>(placements);
++        updated.add(placement);
++        return copy(aliasUrls, updated);
++    }
++
++    /**
++     * Проверяет, есть ли у документа размещение с указанным ID.
++     */
++    public boolean hasPlacement(String placementId) {
++        return placements.stream().anyMatch(p -> p.id().equals(placementId));
++    }
++
++    /**
++     * Возвращает копию с обновлённым статусом CMS у одного размещения.
++     */
++    public DocumentRecord withPlacementCmsStatus(String placementId, CmsStatus newStatus, String newCmsId) {
++        List<Placement> updated = placements.stream()
++                .map(p -> p.id().equals(placementId) ? p.withCmsStatus(newStatus, newCmsId) : p)
++                .toList();
++        return copy(aliasUrls, updated);
++    }
++
++    /**
++     * Возвращает копию, в которой всем размещениям проставлен один и тот же статус CMS.
+      */
+     public DocumentRecord withCmsStatus(CmsStatus newStatus, String newCmsId) {
++        List<Placement> updated = placements.stream()
++                .map(p -> p.withCmsStatus(newStatus, newCmsId))
++                .toList();
++        return copy(aliasUrls, updated);
++    }
++
++    /**
++     * Сводный статус: все размещения {@code UPLOADED} → {@code UPLOADED}; есть {@code FAILED} → {@code FAILED};
++     * иначе {@code PENDING}.
++     */
++    static CmsStatus aggregateStatus(List<Placement> placements) {
++        boolean allUploaded = !placements.isEmpty();
++        for (Placement p : placements) {
++            if (p.cmsStatus() == CmsStatus.FAILED) {
++                return CmsStatus.FAILED;
++            }
++            if (p.cmsStatus() != CmsStatus.UPLOADED) {
++                allUploaded = false;
++            }
++        }
++        return allUploaded ? CmsStatus.UPLOADED : CmsStatus.PENDING;
++    }
++
++    private DocumentRecord copy(List<String> newAliases, List<Placement> newPlacements) {
+         return new DocumentRecord(
+                 url, sha256, sizeBytes, contentType, fileName, localPath,
+                 electionYear, electionDate, electionTitle, electionUrl,
+                 sectionTab, itemTitle, linkText, downloadedAt,
+-                newStatus, newCmsId, aliasUrls
++                cmsStatus, cmsId, newAliases, newPlacements
+         );
+     }
+ }
+diff --git a/src/main/java/com/vention/cmsparser/FileDownloader.java b/src/main/java/com/vention/cmsparser/FileDownloader.java
+index 240561b..d645eb5 100644
+--- a/src/main/java/com/vention/cmsparser/FileDownloader.java
++++ b/src/main/java/com/vention/cmsparser/FileDownloader.java
+@@ -8,23 +8,28 @@ import java.net.http.HttpRequest;
+ import java.net.http.HttpResponse;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
++import java.nio.file.LinkOption;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
+ import java.security.MessageDigest;
+ import java.security.NoSuchAlgorithmException;
+ import java.time.Duration;
+ import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Comparator;
+ import java.util.HexFormat;
+ import java.util.List;
+ import java.util.Optional;
+ import java.util.UUID;
+ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
++import java.util.stream.Stream;
+ 
+ /**
+  * Скачивает найденные документы, выполняет двухуровневую проверку на дубликаты
+- * (по URL до скачивания и по SHA-256 хешу после загрузки во временный файл)
+- * и сохраняет метаданные в {@link RegistryStore}.
++ * (по URL до скачивания и по SHA-256 хешу после загрузки во временный файл),
++ * запоминает все места публикации файла и сохраняет метаданные в {@link RegistryStore}.
++ * Также умеет проверять целостность скачанных файлов, восстанавливать их и удалять все загрузки.
+  */
+ public class FileDownloader {
+ 
+@@ -69,9 +74,13 @@ public class FileDownloader {
+      */
+     public DownloadOutcome download(RecGovScraper.DiscoveredDocument doc) {
+         String url = doc.url();
+-        // Быстрая проверка до сетевого запроса: если URL уже известен, повторно не качаем
++        Placement placement = Placement.from(doc);
++        // Быстрая проверка до сетевого запроса: если URL уже известен, повторно не качаем,
++        // но запоминаем новое место публикации (другая вкладка/кампания) — оно нужно для CMS
+         if (registry.containsUrl(url)) {
+-            return DownloadOutcome.skippedUrl();
++            return registry.addPlacementByUrl(url, placement)
++                    ? DownloadOutcome.placementAdded(registry.findByUrl(url).map(DocumentRecord::localPath).orElse(""))
++                    : DownloadOutcome.skippedUrl();
+         }
+ 
+         Path tempFile = tempDir.resolve(UUID.randomUUID() + ".part");
+@@ -82,6 +91,7 @@ public class FileDownloader {
+             Optional<DocumentRecord> existingByHash = registry.findBySha256(payload.sha256());
+             if (existingByHash.isPresent()) {
+                 registry.addAliasUrl(payload.sha256(), url);
++                registry.addPlacementBySha256(payload.sha256(), placement);
+                 registry.save();
+                 return DownloadOutcome.duplicateHash(existingByHash.get().localPath());
+             }
+@@ -95,28 +105,16 @@ public class FileDownloader {
+             Path targetFile = resolveUniqueTarget(electionDir, safeFileName);
+             Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
+ 
+-            String relativePath = downloadRoot.getParent() != null
+-                    ? downloadRoot.getParent().relativize(targetFile).toString().replace('\\', '/')
+-                    : targetFile.toString().replace('\\', '/');
++            String relativePath = toRelativePath(targetFile);
+ 
+-            DocumentRecord record = new DocumentRecord(
+-                    url,
++            DocumentRecord record = DocumentRecord.newDownloaded(
++                    placement,
+                     payload.sha256(),
+                     payload.sizeBytes(),
+                     payload.contentType(),
+                     targetFile.getFileName().toString(),
+                     relativePath,
+-                    doc.election().year(),
+-                    doc.election().date(),
+-                    doc.election().title(),
+-                    doc.election().url(),
+-                    doc.sectionTab(),
+-                    doc.itemTitle(),
+-                    doc.linkText(),
+-                    Instant.now(),
+-                    CmsStatus.PENDING,
+-                    null,
+-                    List.of()
++                    Instant.now()
+             );
+ 
+             registry.registerNew(record);
+@@ -132,6 +130,122 @@ public class FileDownloader {
+         }
+     }
+ 
++    /**
++     * Проверяет, что файл документа лежит на диске и совпадает с реестром по размеру и SHA-256.
++     *
++     * @return описание проблемы или пустой {@link Optional}, если файл в порядке
++     */
++    public Optional<String> verify(DocumentRecord record) {
++        Path file = resolveLocalPath(record.localPath());
++        try {
++            if (!Files.isRegularFile(file)) {
++                return Optional.of("файл отсутствует");
++            }
++            long size = Files.size(file);
++            if (size != record.sizeBytes()) {
++                return Optional.of("размер " + size + " Б вместо " + record.sizeBytes() + " Б");
++            }
++            if (record.sha256() != null && !record.sha256().equals(computeSha256(file))) {
++                return Optional.of("SHA-256 не совпадает (файл повреждён или изменён)");
++            }
++            return Optional.empty();
++        } catch (IOException e) {
++            return Optional.of("ошибка чтения: " + e.getMessage());
++        }
++    }
++
++    /**
++     * Перекачивает отсутствующий или повреждённый файл по его ссылкам (основной и алиасам)
++     * и кладёт по тому же пути. Файл принимается, только если SHA-256 совпадает с реестром.
++     */
++    public DownloadOutcome restore(DocumentRecord record) {
++        List<String> candidates = new ArrayList<>();
++        candidates.add(record.url());
++        candidates.addAll(record.aliasUrls());
++
++        String lastError = "нет ссылок для скачивания";
++        for (String candidate : candidates) {
++            Path tempFile = tempDir.resolve(UUID.randomUUID() + ".part");
++            try {
++                DownloadPayload payload = fetchWithRetries(candidate, tempFile);
++                if (record.sha256() != null && !record.sha256().equals(payload.sha256())) {
++                    lastError = "содержимое по ссылке изменилось на сайте: " + candidate;
++                    continue;
++                }
++                Path target = resolveLocalPath(record.localPath());
++                Files.createDirectories(target.getParent());
++                Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING);
++                return DownloadOutcome.downloaded(record.localPath());
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++                return DownloadOutcome.failed("прервано");
++            } catch (Exception e) {
++                lastError = e.getMessage();
++            } finally {
++                try {
++                    Files.deleteIfExists(tempFile);
++                } catch (IOException ignored) {
++                }
++            }
++        }
++        return DownloadOutcome.failed(lastError);
++    }
++
++    /**
++     * Удаляет ВСЕ скачанные файлы и папки внутри корневой папки загрузок (сама папка остаётся).
++     * Удаление ограничено папкой загрузок: пути за её пределами не затрагиваются, ссылки не разыменовываются.
++     */
++    public PurgeResult purgeAllDownloads() throws IOException {
++        long[] counters = new long[2]; // [0] — файлов, [1] — байт
++        if (!Files.exists(downloadRoot)) {
++            Files.createDirectories(tempDir);
++            return new PurgeResult(0, 0);
++        }
++
++        List<Path> paths;
++        try (Stream<Path> walk = Files.walk(downloadRoot)) {
++            paths = walk.sorted(Comparator.reverseOrder()).toList();
++        }
++        for (Path path : paths) {
++            Path normalized = path.toAbsolutePath().normalize();
++            if (normalized.equals(downloadRoot) || !normalized.startsWith(downloadRoot)) {
++                continue;
++            }
++            if (Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
++                counters[0]++;
++                counters[1] += Files.size(normalized);
++            }
++            Files.deleteIfExists(normalized);
++        }
++        Files.createDirectories(tempDir);
++        return new PurgeResult(counters[0], counters[1]);
++    }
++
++    /**
++     * Возвращает корневую папку загрузок.
++     */
++    public Path getDownloadRoot() {
++        return downloadRoot;
++    }
++
++    /**
++     * Превращает путь из {@code localPath} реестра (относительно папки проекта) в абсолютный путь на диске.
++     */
++    public Path resolveLocalPath(String localPath) {
++        Path p = Path.of(localPath);
++        if (p.isAbsolute()) {
++            return p.normalize();
++        }
++        Path base = downloadRoot.getParent() != null ? downloadRoot.getParent() : downloadRoot;
++        return base.resolve(p).normalize();
++    }
++
++    private String toRelativePath(Path targetFile) {
++        Path base = downloadRoot.getParent();
++        Path rel = base != null ? base.relativize(targetFile) : targetFile;
++        return rel.toString().replace('\\', '/');
++    }
++
+     /**
+      * Загружает файл во временный путь с общим таймаутом передачи, подсчитывает SHA-256 и повторяет попытки при сбоях.
+      */
+@@ -240,6 +354,12 @@ public class FileDownloader {
+         }
+     }
+ 
++    /**
++     * Итог удаления всех скачанных файлов.
++     */
++    public record PurgeResult(long deletedFiles, long deletedBytes) {
++    }
++
+     /**
+      * Результат обработки документа загрузчиком.
+      */
+@@ -252,6 +372,10 @@ public class FileDownloader {
+             return new DownloadOutcome(Status.SKIPPED_URL, "");
+         }
+ 
++        static DownloadOutcome placementAdded(String existingPath) {
++            return new DownloadOutcome(Status.PLACEMENT_ADDED, existingPath);
++        }
++
+         static DownloadOutcome duplicateHash(String existingPath) {
+             return new DownloadOutcome(Status.DUPLICATE_HASH, existingPath);
+         }
+diff --git a/src/main/java/com/vention/cmsparser/Placement.java b/src/main/java/com/vention/cmsparser/Placement.java
+new file mode 100644
+index 0000000..078586c
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/Placement.java
+@@ -0,0 +1,112 @@
++package com.vention.cmsparser;
++
++import com.fasterxml.jackson.annotation.JsonIgnore;
++import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
++
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.HexFormat;
++
++/**
++ * Одно место публикации документа на старом сайте: кампания → вкладка → пункт → текст ссылки.
++ * Один и тот же файл может быть опубликован в нескольких вкладках и кампаниях;
++ * для CMS каждое такое место — отдельная карточка, поэтому у размещения свой статус и ID в CMS.
++ *
++ * @param id            стабильный короткий идентификатор размещения (см. {@link #computeId})
++ * @param url           ссылка, по которой документ опубликован в этом месте
++ * @param electionYear  год кампании
++ * @param electionDate  дата кампании (как на сайте)
++ * @param electionTitle оригинальное название кампании
++ * @param electionUrl   ссылка на страницу кампании
++ * @param sectionTab    вкладка (раздел) на странице кампании
++ * @param itemTitle     заголовок пункта внутри вкладки
++ * @param linkText      оригинальный текст ссылки на документ (название документа на сайте)
++ * @param cmsStatus     статус заведения этого размещения в CMS
++ * @param cmsId         ID или ссылка на карточку в CMS
++ */
++@JsonIgnoreProperties(ignoreUnknown = true)
++public record Placement(
++        String id,
++        String url,
++        String electionYear,
++        String electionDate,
++        String electionTitle,
++        String electionUrl,
++        String sectionTab,
++        String itemTitle,
++        String linkText,
++        CmsStatus cmsStatus,
++        String cmsId
++) {
++    /**
++     * Заполняет вычисляемый идентификатор и статус по умолчанию.
++     */
++    public Placement {
++        if (cmsStatus == null) {
++            cmsStatus = CmsStatus.PENDING;
++        }
++        if (id == null || id.isBlank()) {
++            id = computeId(electionUrl, sectionTab, itemTitle, url);
++        }
++    }
++
++    /**
++     * Создаёт новое размещение со статусом {@link CmsStatus#PENDING}.
++     */
++    public static Placement of(
++            String url,
++            String electionYear,
++            String electionDate,
++            String electionTitle,
++            String electionUrl,
++            String sectionTab,
++            String itemTitle,
++            String linkText
++    ) {
++        return new Placement(null, url, electionYear, electionDate, electionTitle, electionUrl,
++                sectionTab, itemTitle, linkText, CmsStatus.PENDING, null);
++    }
++
++    /**
++     * Создаёт размещение из найденной парсером ссылки.
++     */
++    public static Placement from(RecGovScraper.DiscoveredDocument doc) {
++        RecGovScraper.ElectionInfo e = doc.election();
++        return of(doc.url(), e.year(), e.date(), e.title(), e.url(), doc.sectionTab(), doc.itemTitle(), doc.linkText());
++    }
++
++    /**
++     * Ключ, по которому два размещения считаются одним и тем же местом на сайте.
++     */
++    @JsonIgnore
++    public String key() {
++        return id;
++    }
++
++    /**
++     * Возвращает копию с обновлённым статусом CMS.
++     */
++    public Placement withCmsStatus(CmsStatus newStatus, String newCmsId) {
++        return new Placement(id, url, electionYear, electionDate, electionTitle, electionUrl,
++                sectionTab, itemTitle, linkText, newStatus, newCmsId);
++    }
++
++    /**
++     * Вычисляет стабильный 12-символьный ID: первые 6 байт SHA-256 от «кампания|вкладка|пункт|url».
++     * Не зависит от времени скачивания, поэтому одинаков при повторных прогонах.
++     */
++    static String computeId(String electionUrl, String sectionTab, String itemTitle, String url) {
++        String raw = nz(electionUrl) + '|' + nz(sectionTab) + '|' + nz(itemTitle) + '|' + nz(url);
++        try {
++            byte[] digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
++            return HexFormat.of().formatHex(digest, 0, 6);
++        } catch (NoSuchAlgorithmException e) {
++            throw new IllegalStateException("Алгоритм SHA-256 недоступен", e);
++        }
++    }
++
++    private static String nz(String s) {
++        return s == null ? "" : s;
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/RecGovScraper.java b/src/main/java/com/vention/cmsparser/RecGovScraper.java
+index 93ea887..28c250b 100644
+--- a/src/main/java/com/vention/cmsparser/RecGovScraper.java
++++ b/src/main/java/com/vention/cmsparser/RecGovScraper.java
+@@ -41,6 +41,9 @@ public class RecGovScraper {
+             "css", "js", "woff", "woff2", "ttf", "eot"
+     );
+ 
++    /** Разделитель частей ключа «url | вкладка | пункт» — символ, который не встречается в тексте страниц. */
++    private static final char KEY_SEPARATOR = '\u0001';
++
+     private final Set<String> docExtensions;
+ 
+     /**
+@@ -92,6 +95,7 @@ public class RecGovScraper {
+     /**
+      * Собирает все ссылки на документы со страницы конкретных выборов,
+      * включая все вкладки {@code getitems(...)} и вложенные страницы на 1 уровень вглубь.
++     * Если один файл опубликован в нескольких вкладках/пунктах, он возвращается для каждого места.
+      */
+     public List<DiscoveredDocument> discoverDocumentsForElection(ElectionInfo election) throws IOException {
+         Document electionDoc = fetchDocument(election.url());
+@@ -214,14 +218,16 @@ public class RecGovScraper {
+             }
+ 
+             if (UrlUtils.isDocumentUrl(absUrl, docExtensions)) {
+-                discovered.putIfAbsent(absUrl, new DiscoveredDocument(
++                addDiscovered(discovered, new DiscoveredDocument(
+                         absUrl,
+                         election,
+                         sectionTab,
+                         itemTitle,
+                         cleanText(link)
+                 ));
+-            } else if (allowSubpageFollow && isFollowableInternalPage(absUrl) && visitedSubpages.add(absUrl)) {
++            } else if (allowSubpageFollow && isFollowableInternalPage(absUrl)
++                    // Подстраница, на которую ссылаются из разных вкладок, обходится для каждой вкладки отдельно
++                    && visitedSubpages.add(absUrl + KEY_SEPARATOR + sectionTab)) {
+                 try {
+                     Document subDoc = fetchDocument(absUrl);
+                     Element subMain = subDoc.selectFirst("main");
+@@ -237,6 +243,24 @@ public class RecGovScraper {
+         }
+     }
+ 
++    /**
++     * Добавляет найденную ссылку с учётом места публикации: один и тот же файл, опубликованный
++     * в разных вкладках или пунктах, сохраняется в каждом из них (для CMS это разные карточки).
++     * Повторный проход по контейнеру вкладки без заголовка пункта не создаёт дубль, если ссылка
++     * в этой вкладке уже найдена внутри конкретного пункта.
++     */
++    static void addDiscovered(Map<String, DiscoveredDocument> discovered, DiscoveredDocument doc) {
++        String urlSectionPrefix = doc.url() + KEY_SEPARATOR + doc.sectionTab() + KEY_SEPARATOR;
++        if (doc.itemTitle() == null || doc.itemTitle().isEmpty()) {
++            for (String existingKey : discovered.keySet()) {
++                if (existingKey.startsWith(urlSectionPrefix)) {
++                    return;
++                }
++            }
++        }
++        discovered.putIfAbsent(urlSectionPrefix + (doc.itemTitle() == null ? "" : doc.itemTitle()), doc);
++    }
++
+     /**
+      * Проверяет, можно ли перейти по внутренней ссылке сайта для поиска документов.
+      */
+diff --git a/src/main/java/com/vention/cmsparser/RegistryStore.java b/src/main/java/com/vention/cmsparser/RegistryStore.java
+index 988f4ef..c95d60f 100644
+--- a/src/main/java/com/vention/cmsparser/RegistryStore.java
++++ b/src/main/java/com/vention/cmsparser/RegistryStore.java
+@@ -12,6 +12,7 @@ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
+ import java.time.Instant;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -19,18 +20,20 @@ import java.util.Optional;
+ 
+ /**
+  * Управляет загрузкой, индексированием в памяти и атомарным сохранением {@code registry.json}.
+- * Поддерживает быструю проверку дубликатов как по URL (включая алиасы), так и по SHA-256 хешу содержимого.
++ * Поддерживает быстрый поиск по URL (включая алиасы), SHA-256 хешу содержимого и ID размещения.
+  */
+ public class RegistryStore {
+ 
+-    private static final int FORMAT_VERSION = 1;
++    static final int FORMAT_VERSION = 2;
+     private static final int MOVE_RETRIES = 5;
+ 
+     private final Path registryPath;
+     private final ObjectMapper mapper;
+     private final List<DocumentRecord> documents = new ArrayList<>();
+-    private final Map<String, Integer> indexByUrl = new LinkedHashMap<>();
+-    private final Map<String, Integer> indexBySha256 = new LinkedHashMap<>();
++    private final Map<String, Integer> indexByUrl = new HashMap<>();
++    private final Map<String, Integer> indexBySha256 = new HashMap<>();
++    private final Map<String, Integer> indexByPlacementId = new HashMap<>();
++    private boolean dirty;
+ 
+     /**
+      * Создаёт хранилище реестра для указанного пути к JSON-файлу.
+@@ -44,13 +47,11 @@ public class RegistryStore {
+     }
+ 
+     /**
+-     * Загружает существующий {@code registry.json} с диска и строит индексы для поиска дубликатов.
++     * Загружает существующий {@code registry.json} с диска и строит индексы.
++     * Записи старого формата (без {@code placements}) мигрируются автоматически при чтении.
+      */
+     public void load() throws IOException {
+-        documents.clear();
+-        indexByUrl.clear();
+-        indexBySha256.clear();
+-
++        resetInMemory();
+         if (!Files.exists(registryPath) || Files.size(registryPath) == 0) {
+             return;
+         }
+@@ -61,6 +62,8 @@ public class RegistryStore {
+                 indexRecord(record);
+             }
+         }
++        // Старый формат будет переписан в новый при первом сохранении
++        dirty = data.version() < FORMAT_VERSION;
+     }
+ 
+     /**
+@@ -70,6 +73,14 @@ public class RegistryStore {
+         return indexByUrl.containsKey(normalizedUrl);
+     }
+ 
++    /**
++     * Ищет документ по URL (основному или алиасу).
++     */
++    public Optional<DocumentRecord> findByUrl(String normalizedUrl) {
++        Integer idx = indexByUrl.get(normalizedUrl);
++        return idx == null ? Optional.empty() : Optional.of(documents.get(idx));
++    }
++
+     /**
+      * Ищет уже скачанный документ по SHA-256 хешу его содержимого.
+      */
+@@ -78,11 +89,20 @@ public class RegistryStore {
+         return idx == null ? Optional.empty() : Optional.of(documents.get(idx));
+     }
+ 
++    /**
++     * Ищет документ, которому принадлежит размещение с указанным ID.
++     */
++    public Optional<DocumentRecord> findByPlacementId(String placementId) {
++        Integer idx = indexByPlacementId.get(placementId);
++        return idx == null ? Optional.empty() : Optional.of(documents.get(idx));
++    }
++
+     /**
+      * Регистрирует новый документ в памяти и обновляет индексы поиска.
+      */
+     public void registerNew(DocumentRecord record) {
+         indexRecord(record);
++        dirty = true;
+     }
+ 
+     /**
+@@ -93,9 +113,63 @@ public class RegistryStore {
+         if (idx == null) {
+             return;
+         }
+-        DocumentRecord updated = documents.get(idx).withAddedAlias(aliasUrl);
+-        documents.set(idx, updated);
+-        indexByUrl.putIfAbsent(aliasUrl, idx);
++        DocumentRecord current = documents.get(idx);
++        DocumentRecord updated = current.withAddedAlias(aliasUrl);
++        if (updated != current) {
++            documents.set(idx, updated);
++            indexByUrl.putIfAbsent(aliasUrl, idx);
++            dirty = true;
++        }
++    }
++
++    /**
++     * Добавляет новое место публикации к документу, найденному по URL.
++     *
++     * @return {@code true}, если размещение новое и было добавлено
++     */
++    public boolean addPlacementByUrl(String normalizedUrl, Placement placement) {
++        Integer idx = indexByUrl.get(normalizedUrl);
++        return idx != null && addPlacementAt(idx, placement);
++    }
++
++    /**
++     * Добавляет новое место публикации к документу, найденному по SHA-256.
++     *
++     * @return {@code true}, если размещение новое и было добавлено
++     */
++    public boolean addPlacementBySha256(String sha256, Placement placement) {
++        Integer idx = indexBySha256.get(sha256);
++        return idx != null && addPlacementAt(idx, placement);
++    }
++
++    /**
++     * Обновляет статус CMS одного размещения.
++     *
++     * @return {@code true}, если размещение найдено
++     */
++    public boolean updatePlacementCmsStatus(String placementId, CmsStatus status, String cmsId) {
++        Integer idx = indexByPlacementId.get(placementId);
++        if (idx == null) {
++            return false;
++        }
++        documents.set(idx, documents.get(idx).withPlacementCmsStatus(placementId, status, cmsId));
++        dirty = true;
++        return true;
++    }
++
++    /**
++     * Проставляет статус CMS всем размещениям документа.
++     *
++     * @return {@code true}, если документ найден
++     */
++    public boolean updateCmsStatus(String sha256, CmsStatus status, String cmsId) {
++        Integer idx = indexBySha256.get(sha256);
++        if (idx == null) {
++            return false;
++        }
++        documents.set(idx, documents.get(idx).withCmsStatus(status, cmsId));
++        dirty = true;
++        return true;
+     }
+ 
+     /**
+@@ -106,7 +180,7 @@ public class RegistryStore {
+     }
+ 
+     /**
+-     * Возвращает документы со статусом {@link CmsStatus#PENDING}, готовые к отправке в CMS.
++     * Возвращает документы, у которых сводный статус {@link CmsStatus#PENDING}.
+      */
+     public List<DocumentRecord> getPendingForCms() {
+         return documents.stream()
+@@ -115,44 +189,95 @@ public class RegistryStore {
+     }
+ 
+     /**
+-     * Возвращает общее количество уникальных документов в реестре.
++     * Возвращает все размещения (документ + место) с указанными статусами CMS,
++     * опционально только для одной кампании.
++     *
++     * @param electionUrl ссылка на кампанию или {@code null} для всех кампаний
++     * @param statuses    допустимые статусы; пустой массив — любые
++     */
++    public List<PlacedDocument> getPlacements(String electionUrl, CmsStatus... statuses) {
++        List<PlacedDocument> result = new ArrayList<>();
++        for (DocumentRecord doc : documents) {
++            for (Placement p : doc.placements()) {
++                if (electionUrl != null && !electionUrl.equals(p.electionUrl())) {
++                    continue;
++                }
++                if (statuses.length > 0 && !contains(statuses, p.cmsStatus())) {
++                    continue;
++                }
++                result.add(new PlacedDocument(doc, p));
++            }
++        }
++        return result;
++    }
++
++    /**
++     * Возвращает общее количество уникальных файлов в реестре.
+      */
+     public int size() {
+         return documents.size();
+     }
+ 
+     /**
+-     * Возвращает все документы из реестра, относящиеся к указанной избирательной кампании.
++     * Возвращает общее количество размещений (мест публикации) по всем документам.
+      */
+-    public List<DocumentRecord> getDocumentsByElectionUrl(String electionUrl) {
++    public int placementCount() {
++        return documents.stream().mapToInt(d -> d.placements().size()).sum();
++    }
++
++    /**
++     * Возвращает все размещения указанной кампании.
++     */
++    public List<PlacedDocument> getDocumentsByElectionUrl(String electionUrl) {
+         if (electionUrl == null || electionUrl.isBlank()) {
+             return List.of();
+         }
+-        return documents.stream()
+-                .filter(d -> electionUrl.equals(d.electionUrl()))
+-                .toList();
++        return getPlacements(electionUrl);
+     }
+ 
+     /**
+-     * Формирует сводку скачанных документов в разрезе каждой избирательной кампании.
++     * Формирует сводку по каждой кампании. Документ, опубликованный в нескольких кампаниях,
++     * учитывается в каждой из них.
+      */
+     public List<ElectionSummary> getElectionSummaries() {
+         Map<String, ElectionSummaryAccumulator> grouped = new LinkedHashMap<>();
+         for (DocumentRecord doc : documents) {
+-            String key = doc.electionUrl() == null ? "" : doc.electionUrl();
+-            ElectionSummaryAccumulator acc = grouped.computeIfAbsent(
+-                    key,
+-                    k -> new ElectionSummaryAccumulator(
+-                            doc.electionYear(), doc.electionDate(), doc.electionTitle(), key
+-                    )
+-            );
+-            acc.add(doc);
++            for (Placement p : doc.placements()) {
++                String key = p.electionUrl() == null ? "" : p.electionUrl();
++                grouped.computeIfAbsent(key, k -> new ElectionSummaryAccumulator(
++                        p.electionYear(), p.electionDate(), p.electionTitle(), key
++                )).add(doc, p);
++            }
+         }
+         return grouped.values().stream()
+                 .map(ElectionSummaryAccumulator::toSummary)
+                 .toList();
+     }
+ 
++    /**
++     * Полностью очищает реестр в памяти. Чтобы изменения попали на диск, нужно вызвать {@link #save()}.
++     */
++    public void clear() {
++        resetInMemory();
++        dirty = true;
++    }
++
++    /**
++     * Есть ли несохранённые изменения.
++     */
++    public boolean isDirty() {
++        return dirty;
++    }
++
++    /**
++     * Сохраняет реестр, только если в нём есть несохранённые изменения.
++     */
++    public void saveIfDirty() throws IOException {
++        if (dirty) {
++            save();
++        }
++    }
++
+     /**
+      * Сохраняет реестр на диск через временный файл с защитой от кратковременной блокировки на Windows.
+      */
+@@ -166,6 +291,7 @@ public class RegistryStore {
+         RegistryFile payload = new RegistryFile(FORMAT_VERSION, Instant.now(), documents);
+         mapper.writeValue(tempFile.toFile(), payload);
+         moveWithRetry(tempFile, registryPath);
++        dirty = false;
+     }
+ 
+     /**
+@@ -197,8 +323,28 @@ public class RegistryStore {
+         throw lastError;
+     }
+ 
++    private boolean addPlacementAt(int idx, Placement placement) {
++        DocumentRecord current = documents.get(idx);
++        DocumentRecord updated = current.withAddedPlacement(placement);
++        if (updated == current) {
++            return false;
++        }
++        documents.set(idx, updated);
++        indexByPlacementId.putIfAbsent(placement.id(), idx);
++        dirty = true;
++        return true;
++    }
++
++    private void resetInMemory() {
++        documents.clear();
++        indexByUrl.clear();
++        indexBySha256.clear();
++        indexByPlacementId.clear();
++        dirty = false;
++    }
++
+     /**
+-     * Добавляет запись документа в список и обновляет индексы по URL и SHA-256.
++     * Добавляет запись документа в список и обновляет индексы по URL, SHA-256 и ID размещений.
+      */
+     private void indexRecord(DocumentRecord record) {
+         int idx = documents.size();
+@@ -214,10 +360,28 @@ public class RegistryStore {
+         if (record.sha256() != null && !record.sha256().isBlank()) {
+             indexBySha256.putIfAbsent(record.sha256(), idx);
+         }
++        for (Placement p : record.placements()) {
++            indexByPlacementId.putIfAbsent(p.id(), idx);
++        }
++    }
++
++    private static boolean contains(CmsStatus[] statuses, CmsStatus status) {
++        for (CmsStatus s : statuses) {
++            if (s == status) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Документ в конкретном месте публикации — то, что заводится в CMS одной карточкой.
++     */
++    public record PlacedDocument(DocumentRecord document, Placement placement) {
+     }
+ 
+     /**
+-     * Сводная статистика скачанных документов по одной избирательной кампании.
++     * Сводная статистика по одной избирательной кампании (в размещениях).
+      */
+     public record ElectionSummary(
+             String electionYear,
+@@ -253,15 +417,13 @@ public class RegistryStore {
+             this.url = url == null ? "" : url;
+         }
+ 
+-        void add(DocumentRecord doc) {
++        void add(DocumentRecord doc, Placement placement) {
+             totalDocs++;
+             totalBytes += doc.sizeBytes();
+-            if (doc.cmsStatus() == CmsStatus.UPLOADED) {
+-                uploadedCount++;
+-            } else if (doc.cmsStatus() == CmsStatus.FAILED) {
+-                failedCount++;
+-            } else {
+-                pendingCount++;
++            switch (placement.cmsStatus()) {
++                case UPLOADED -> uploadedCount++;
++                case FAILED -> failedCount++;
++                default -> pendingCount++;
+             }
+         }
+ 
+diff --git a/src/main/java/com/vention/cmsparser/Status.java b/src/main/java/com/vention/cmsparser/Status.java
+index 0120a1e..a5406b5 100644
+--- a/src/main/java/com/vention/cmsparser/Status.java
++++ b/src/main/java/com/vention/cmsparser/Status.java
+@@ -10,6 +10,8 @@ public enum Status {
+     SKIPPED_URL,
+     /** Найден дубликат по SHA-256, добавлен алиас без дублирования файла на диске. */
+     DUPLICATE_HASH,
++    /** Файл уже скачан, но найден в новом месте (вкладке/кампании) — место добавлено в реестр. */
++    PLACEMENT_ADDED,
+     /** Ошибка при скачивании или сохранении. */
+     FAILED
+ }
+\ No newline at end of file
+diff --git a/src/test/java/com/vention/cmsparser/CmsManifestTest.java b/src/test/java/com/vention/cmsparser/CmsManifestTest.java
+new file mode 100644
+index 0000000..966dd68
+--- /dev/null
++++ b/src/test/java/com/vention/cmsparser/CmsManifestTest.java
+@@ -0,0 +1,94 @@
++package com.vention.cmsparser;
++
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class CmsManifestTest {
++
++    private static final String E1 = "https://www.rec.gov.by/ru/election-schedule-ru/view/sr5-sozyva-ru";
++
++    @TempDir
++    Path tmp;
++
++    @Test
++    void csvEscapingRoundTrip() {
++        List<String> values = List.of("простой", "с ; разделителем", "с \"кавычками\"", "две\nстроки", "");
++        String row = CsvUtils.formatRow(values, ';');
++        List<List<String>> parsed = CsvUtils.parse(CsvUtils.UTF8_BOM + row + "\r\n", ';');
++        assertEquals(1, parsed.size());
++        assertEquals(values, parsed.getFirst());
++    }
++
++    @Test
++    void detectsDelimiterAfterExcelResave() {
++        assertEquals(',', CsvUtils.detectDelimiter("placementId,cmsStatus,cmsId\n1,UPLOADED,5"));
++        assertEquals(';', CsvUtils.detectDelimiter(CsvUtils.UTF8_BOM + "placementId;cmsStatus;cmsId\n"));
++        assertEquals('\t', CsvUtils.detectDelimiter("placementId\tcmsStatus\tcmsId\n"));
++    }
++
++    @Test
++    void exportThenImportUpdatesOnlyFilledPlacements() throws Exception {
++        RegistryStore store = new RegistryStore(tmp.resolve("registry.json"));
++        Placement a = Placement.of("https://x/a.pdf", "2012", "30 июня", "СР-5", E1, "Общая информация", "Сообщения", "Сообщение; итоги");
++        Placement b = Placement.of("https://x/a.pdf", "2012", "30 июня", "СР-5", E1, "Итоги", "Итоги выборов", "Итоги \"СР\"");
++        store.registerNew(DocumentRecord.newDownloaded(a, "sha-a", 100, "application/pdf", "a.pdf", "downloads/a.pdf", Instant.now()));
++        store.addPlacementByUrl("https://x/a.pdf", b);
++        store.save();
++
++        CmsManifest manifest = new CmsManifest(store, tmp.resolve("cms-export"));
++        Path csv = manifest.exportPlacements(store.getPlacements(null, CmsStatus.PENDING), "pending");
++
++        String content = Files.readString(csv, StandardCharsets.UTF_8);
++        assertTrue(content.startsWith(CsvUtils.UTF8_BOM), "BOM нужен для Excel");
++        List<List<String>> rows = CsvUtils.parse(content, ';');
++        assertEquals(3, rows.size(), "заголовок + 2 размещения");
++        assertEquals("Сообщение; итоги", rows.get(1).get(CmsManifest.COLUMNS.indexOf("linkText")));
++
++        // Оператор заполнил только первую строку и пересохранил CSV через запятую
++        StringBuilder edited = new StringBuilder("cmsId,placementId,cmsStatus\n");
++        edited.append("https://cms/doc/77,").append(a.id()).append(",uploaded\n");
++        edited.append(",").append(b.id()).append(",\n");
++        edited.append("1,unknown-id,UPLOADED\n");
++        Path filled = tmp.resolve("filled.csv");
++        Files.writeString(filled, edited.toString(), StandardCharsets.UTF_8);
++
++        CmsManifest.ImportResult result = manifest.importStatuses(filled);
++        assertEquals(1, result.updated());
++        assertEquals(1, result.unchanged());
++        assertEquals(List.of("unknown-id"), result.unknownKeys());
++
++        RegistryStore reloaded = new RegistryStore(tmp.resolve("registry.json"));
++        reloaded.load();
++        DocumentRecord doc = reloaded.getAllDocuments().getFirst();
++        assertEquals(CmsStatus.UPLOADED, doc.placements().get(0).cmsStatus());
++        assertEquals("https://cms/doc/77", doc.placements().get(0).cmsId());
++        assertEquals(CmsStatus.PENDING, doc.placements().get(1).cmsStatus());
++        assertEquals(CmsStatus.PENDING, doc.cmsStatus(), "файл заведён не во всех местах");
++        assertEquals(1, reloaded.getPlacements(null, CmsStatus.PENDING).size());
++    }
++
++    @Test
++    void invalidStatusIsReportedAndNotApplied() throws Exception {
++        RegistryStore store = new RegistryStore(tmp.resolve("registry.json"));
++        Placement a = Placement.of("https://x/a.pdf", "2012", "", "СР-5", E1, "A", "", "x");
++        store.registerNew(DocumentRecord.newDownloaded(a, "sha-a", 1, "", "a.pdf", "downloads/a.pdf", Instant.now()));
++
++        Path filled = tmp.resolve("filled.csv");
++        Files.writeString(filled, "placementId;cmsStatus\n" + a.id() + ";ГОТОВО\n", StandardCharsets.UTF_8);
++
++        CmsManifest.ImportResult result = new CmsManifest(store, tmp).importStatuses(filled);
++        assertEquals(0, result.updated());
++        assertEquals(1, result.invalidRows().size());
++        assertNull(CmsManifest.parseStatus("ГОТОВО"));
++    }
++}
+diff --git a/src/test/java/com/vention/cmsparser/FileDownloaderTest.java b/src/test/java/com/vention/cmsparser/FileDownloaderTest.java
+new file mode 100644
+index 0000000..af08250
+--- /dev/null
++++ b/src/test/java/com/vention/cmsparser/FileDownloaderTest.java
+@@ -0,0 +1,74 @@
++package com.vention.cmsparser;
++
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.MessageDigest;
++import java.time.Instant;
++import java.util.HexFormat;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class FileDownloaderTest {
++
++    @TempDir
++    Path project;
++
++    @Test
++    void purgeDeletesEverythingInsideDownloadsOnly() throws Exception {
++        Path downloads = project.resolve("downloads");
++        Path outside = Files.writeString(project.resolve("registry.json"), "{}");
++        FileDownloader downloader = new FileDownloader(downloads, new RegistryStore(outside));
++
++        Path campaign = Files.createDirectories(downloads.resolve("2025_Выборы Президента"));
++        Files.write(campaign.resolve("a.pdf"), new byte[1000]);
++        Files.write(campaign.resolve("b.docx"), new byte[24]);
++        Files.write(downloads.resolve(".tmp").resolve("x.part"), new byte[1]);
++
++        FileDownloader.PurgeResult result = downloader.purgeAllDownloads();
++
++        assertEquals(3, result.deletedFiles());
++        assertEquals(1025, result.deletedBytes());
++        assertTrue(Files.isDirectory(downloads), "сама папка загрузок остаётся");
++        assertTrue(Files.isDirectory(downloads.resolve(".tmp")), "временная папка пересоздаётся");
++        assertFalse(Files.exists(campaign));
++        assertTrue(Files.exists(outside), "файлы вне папки загрузок не трогаются");
++    }
++
++    @Test
++    void verifyDetectsMissingResizedAndCorruptedFiles() throws Exception {
++        Path downloads = project.resolve("downloads");
++        FileDownloader downloader = new FileDownloader(downloads, new RegistryStore(project.resolve("registry.json")));
++
++        byte[] content = "hello".getBytes();
++        String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
++        Path file = Files.createDirectories(downloads.resolve("c")).resolve("doc.pdf");
++        Files.write(file, content);
++
++        Placement p = Placement.of("https://x/doc.pdf", "", "", "", "e", "t", "", "x");
++        DocumentRecord record = DocumentRecord.newDownloaded(p, sha, content.length, "", "doc.pdf",
++                "downloads/c/doc.pdf", Instant.now());
++
++        assertTrue(downloader.verify(record).isEmpty(), "файл в порядке");
++
++        Files.write(file, "HELLO".getBytes());
++        assertTrue(downloader.verify(record).orElseThrow().contains("SHA-256"));
++
++        Files.write(file, "hello!".getBytes());
++        assertTrue(downloader.verify(record).orElseThrow().contains("размер"));
++
++        Files.delete(file);
++        assertEquals("файл отсутствует", downloader.verify(record).orElseThrow());
++    }
++
++    @Test
++    void consoleSelectionParsing() {
++        assertEquals(java.util.List.of(4, 5, 7, 8, 9), ConsoleApp.parseIndexSelection("5,6, 8-10", 20));
++        assertEquals(java.util.List.of(), ConsoleApp.parseIndexSelection("abc", 20));
++        assertEquals(-1, ConsoleApp.parseSingleIndex("0", 5));
++    }
++}
+diff --git a/src/test/java/com/vention/cmsparser/RegistryPlacementsTest.java b/src/test/java/com/vention/cmsparser/RegistryPlacementsTest.java
+new file mode 100644
+index 0000000..f1b7acd
+--- /dev/null
++++ b/src/test/java/com/vention/cmsparser/RegistryPlacementsTest.java
+@@ -0,0 +1,145 @@
++package com.vention.cmsparser;
++
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class RegistryPlacementsTest {
++
++    private static final String E1 = "https://www.rec.gov.by/ru/election-schedule-ru/view/sr5-sozyva-ru";
++    private static final String E2 = "https://www.rec.gov.by/ru/election-schedule-ru/view/pp5-sozyva-ru";
++    private static final String URL = "https://www.rec.gov.by/uploads/folderForLinks/elections-srns5-soob2.pdf";
++
++    @TempDir
++    Path tmp;
++
++    @Test
++    void legacyRecordWithoutPlacementsIsMigratedOnLoad() throws Exception {
++        String legacy = """
++                {
++                  "version" : 1,
++                  "updatedAt" : "2026-12-17T20:00:00Z",
++                  "documents" : [ {
++                    "url" : "%s",
++                    "sha256" : "abc",
++                    "sizeBytes" : 10,
++                    "contentType" : "application/pdf",
++                    "fileName" : "soob2.pdf",
++                    "localPath" : "downloads/x/soob2.pdf",
++                    "electionYear" : "2012",
++                    "electionDate" : "30 июня",
++                    "electionTitle" : "Выборы СР пятого созыва",
++                    "electionUrl" : "%s",
++                    "sectionTab" : "Общая информация",
++                    "itemTitle" : "Сообщения",
++                    "linkText" : "Сообщение об итогах",
++                    "downloadedAt" : "2026-12-17T19:56:32Z",
++                    "cmsStatus" : "UPLOADED",
++                    "cmsId" : "cms-42",
++                    "aliasUrls" : [ ]
++                  } ]
++                }
++                """.formatted(URL, E1);
++        Path file = tmp.resolve("registry.json");
++        Files.writeString(file, legacy, StandardCharsets.UTF_8);
++
++        RegistryStore store = new RegistryStore(file);
++        store.load();
++
++        DocumentRecord doc = store.getAllDocuments().getFirst();
++        assertEquals(1, doc.placements().size());
++        Placement p = doc.placements().getFirst();
++        assertEquals("Общая информация", p.sectionTab());
++        assertEquals(CmsStatus.UPLOADED, p.cmsStatus(), "статус CMS старой записи должен сохраниться");
++        assertEquals("cms-42", p.cmsId());
++        assertTrue(store.isDirty(), "старый формат должен быть переписан при сохранении");
++
++        store.save();
++        RegistryStore reloaded = new RegistryStore(file);
++        reloaded.load();
++        assertFalse(reloaded.isDirty());
++        assertEquals(p.id(), reloaded.getAllDocuments().getFirst().placements().getFirst().id(),
++                "ID размещения стабилен между сохранениями");
++    }
++
++    @Test
++    void sameFileInSecondTabAndSecondElectionAddsPlacements() throws Exception {
++        RegistryStore store = new RegistryStore(tmp.resolve("registry.json"));
++        Placement first = Placement.of(URL, "2012", "", "СР-5", E1, "Общая информация", "Сообщения", "Итоги");
++        store.registerNew(DocumentRecord.newDownloaded(first, "abc", 10, "application/pdf", "soob2.pdf",
++                "downloads/x/soob2.pdf", Instant.now()));
++
++        Placement sameTabAgain = Placement.of(URL, "2012", "", "СР-5", E1, "Общая информация", "Сообщения", "Итоги");
++        Placement otherTab = Placement.of(URL, "2012", "", "СР-5", E1, "Итоги", "Итоги выборов", "Итоги");
++        Placement otherElection = Placement.of(URL, "2012", "", "ПП-5", E2, "Итоги", "", "Итоги");
++
++        assertFalse(store.addPlacementByUrl(URL, sameTabAgain), "то же место не дублируется");
++        assertTrue(store.addPlacementByUrl(URL, otherTab));
++        assertTrue(store.addPlacementBySha256("abc", otherElection));
++
++        assertEquals(1, store.size());
++        assertEquals(3, store.placementCount());
++        assertEquals(2, store.getDocumentsByElectionUrl(E1).size());
++        assertEquals(1, store.getDocumentsByElectionUrl(E2).size());
++        assertEquals(2, store.getElectionSummaries().size());
++        assertNotEquals(first.id(), otherTab.id());
++    }
++
++    @Test
++    void aggregateStatusFollowsPlacements() {
++        Placement a = Placement.of(URL, "2012", "", "СР-5", E1, "A", "", "x");
++        Placement b = Placement.of(URL, "2012", "", "СР-5", E1, "B", "", "x");
++        DocumentRecord doc = DocumentRecord.newDownloaded(a, "abc", 1, "", "f", "p", Instant.now())
++                .withAddedPlacement(b);
++
++        assertEquals(CmsStatus.PENDING, doc.cmsStatus());
++        doc = doc.withPlacementCmsStatus(a.id(), CmsStatus.UPLOADED, "1");
++        assertEquals(CmsStatus.PENDING, doc.cmsStatus(), "заведено только одно из двух мест");
++        doc = doc.withPlacementCmsStatus(b.id(), CmsStatus.UPLOADED, "2");
++        assertEquals(CmsStatus.UPLOADED, doc.cmsStatus());
++        doc = doc.withPlacementCmsStatus(b.id(), CmsStatus.FAILED, "2");
++        assertEquals(CmsStatus.FAILED, doc.cmsStatus());
++    }
++
++    @Test
++    void scraperKeepsFileInEveryTabButSkipsUntitledDuplicateInSameTab() {
++        RecGovScraper.ElectionInfo election = new RecGovScraper.ElectionInfo("2012", "", "СР-5", E1);
++        Map<String, RecGovScraper.DiscoveredDocument> found = new LinkedHashMap<>();
++
++        RecGovScraper.addDiscovered(found, new RecGovScraper.DiscoveredDocument(URL, election, "Общая информация", "Сообщения", "a"));
++        // повторный проход по всему контейнеру вкладки — без заголовка пункта
++        RecGovScraper.addDiscovered(found, new RecGovScraper.DiscoveredDocument(URL, election, "Общая информация", "", "a"));
++        RecGovScraper.addDiscovered(found, new RecGovScraper.DiscoveredDocument(URL, election, "Итоги", "Итоги выборов", "a"));
++
++        List<String> tabs = found.values().stream().map(RecGovScraper.DiscoveredDocument::sectionTab).toList();
++        assertEquals(List.of("Общая информация", "Итоги"), tabs);
++    }
++
++    @Test
++    void clearEmptiesRegistry() throws Exception {
++        RegistryStore store = new RegistryStore(tmp.resolve("registry.json"));
++        Placement p = Placement.of(URL, "2012", "", "СР-5", E1, "A", "", "x");
++        store.registerNew(DocumentRecord.newDownloaded(p, "abc", 1, "", "f", "p", Instant.now()));
++        store.save();
++
++        store.clear();
++        store.save();
++
++        RegistryStore reloaded = new RegistryStore(tmp.resolve("registry.json"));
++        reloaded.load();
++        assertEquals(0, reloaded.size());
++        assertFalse(reloaded.containsUrl(URL));
++    }
++}
+-- 
+2.43.0
+

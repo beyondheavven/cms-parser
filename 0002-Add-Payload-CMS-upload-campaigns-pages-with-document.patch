@@ -1,0 +1,2623 @@
+From 0d83e7de4f02b25cb167ea04bf28169f6805a7f6 Mon Sep 17 00:00:00 2001
+From: Kiryl Kurzau <kkurzau@gmail.com>
+Date: Fri, 18 Dec 2026 12:01:30 +0300
+Subject: [PATCH 2/2] Add Payload CMS upload: campaigns, pages with document
+ blocks, media
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- cms package: Payload REST client (login / payload-token, find, create, update, multipart upload),
+  CmsUploader that follows the manual flow: find campaign by title+year (no duplicates),
+  upload files to "Медиафайлы" folder 16 once and reuse by id, build page with anchorNav and
+  documentList blocks grouped like the old site, append only missing blocks to existing pages,
+  create campaign or link page, publish, mark placements UPLOADED in registry
+- dry-run modes: offline plan to JSON, and plan with read-only CMS checks
+- date label parser (single date, ranges, rounds, months only, fallback to today),
+  slug transliteration matching existing CMS slugs, CAPS normalization of document names,
+  configurable old-tab -> anchor mapping (cms-tabs.txt) and settings (cms.properties)
+- scraper keeps the top-level item as group and stores the nested item title separately;
+  each scan rebuilds the campaign placements in page order, keeping CMS statuses
+- menu item 10 and CLI --cms-upload [--dry-run|--offline] [--election=...]; tests
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016VFxzX93xJXqsNsB8VRgzi
+---
+ src/main/java/Downloader.java                 |  35 +-
+ .../com/vention/cmsparser/ConsoleApp.java     |  30 +-
+ .../com/vention/cmsparser/DocumentRecord.java |  30 +-
+ .../java/com/vention/cmsparser/Placement.java |  34 +-
+ .../com/vention/cmsparser/RecGovScraper.java  |  60 +-
+ .../com/vention/cmsparser/RegistryStore.java  |  86 +++
+ .../com/vention/cmsparser/cms/CmsApi.java     |  44 ++
+ .../com/vention/cmsparser/cms/CmsConfig.java  |  79 +++
+ .../vention/cmsparser/cms/CmsCredentials.java |  74 +++
+ .../com/vention/cmsparser/cms/CmsMenu.java    | 175 ++++++
+ .../vention/cmsparser/cms/CmsUploader.java    | 513 ++++++++++++++++++
+ .../cmsparser/cms/DateLabelParser.java        | 143 +++++
+ .../vention/cmsparser/cms/PayloadClient.java  | 206 +++++++
+ .../com/vention/cmsparser/cms/Slugify.java    |  47 ++
+ .../com/vention/cmsparser/cms/TabMapping.java | 106 ++++
+ .../vention/cmsparser/cms/TextNormalizer.java | 138 +++++
+ .../cmsparser/NestedItemsAndSyncTest.java     |  77 +++
+ .../vention/cmsparser/cms/CmsHelpersTest.java |  85 +++
+ .../cmsparser/cms/CmsUploaderTest.java        | 242 +++++++++
+ 19 files changed, 2183 insertions(+), 21 deletions(-)
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/CmsApi.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/CmsConfig.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/CmsCredentials.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/CmsMenu.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/CmsUploader.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/DateLabelParser.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/PayloadClient.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/Slugify.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/TabMapping.java
+ create mode 100644 src/main/java/com/vention/cmsparser/cms/TextNormalizer.java
+ create mode 100644 src/test/java/com/vention/cmsparser/NestedItemsAndSyncTest.java
+ create mode 100644 src/test/java/com/vention/cmsparser/cms/CmsHelpersTest.java
+ create mode 100644 src/test/java/com/vention/cmsparser/cms/CmsUploaderTest.java
+
+diff --git a/src/main/java/Downloader.java b/src/main/java/Downloader.java
+index 017629a..15b674d 100644
+--- a/src/main/java/Downloader.java
++++ b/src/main/java/Downloader.java
+@@ -3,6 +3,11 @@ import com.vention.cmsparser.ConsoleApp;
+ import com.vention.cmsparser.FileDownloader;
+ import com.vention.cmsparser.RecGovScraper;
+ import com.vention.cmsparser.RegistryStore;
++import com.vention.cmsparser.cms.CmsMenu;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
+ 
+ import java.nio.file.Path;
+ import java.nio.file.Paths;
+@@ -18,7 +23,9 @@ import java.util.logging.Logger;
+  *     <li>{@code --all} — скачать документы по всем кампаниям;</li>
+  *     <li>{@code --limit=N} — только по первым N кампаниям;</li>
+  *     <li>{@code --export} — выгрузить ожидающие загрузки в CMS документы в CSV ({@code cms-export/});</li>
+- *     <li>{@code --verify} — проверить целостность скачанных файлов (код выхода 1, если есть проблемы).</li>
++ *     <li>{@code --verify} — проверить целостность скачанных файлов (код выхода 1, если есть проблемы);</li>
++ *     <li>{@code --cms-upload [--dry-run | --offline] [--election=часть-адреса]} — перенести кампании в CMS
++ *     ({@code --dry-run} — план с проверкой CMS без изменений, {@code --offline} — план без обращения к CMS).</li>
+  * </ul>
+  */
+ public class Downloader {
+@@ -56,6 +63,17 @@ public class Downloader {
+         FileDownloader fileDownloader = new FileDownloader(DOWNLOAD_DIR, registry);
+         CmsManifest cmsManifest = new CmsManifest(registry, CMS_EXPORT_DIR);
+         ConsoleApp app = new ConsoleApp(TARGET_URL, registry, scraper, fileDownloader, cmsManifest);
++        CmsMenu cmsMenu = new CmsMenu(registry, fileDownloader, Paths.get("").toAbsolutePath());
++        app.setCmsMenu(cmsMenu);
++
++        if (hasFlag(args, "--cms-upload")) {
++            CmsMenu.Mode mode = hasFlag(args, "--offline") ? CmsMenu.Mode.OFFLINE_DRY_RUN
++                    : hasFlag(args, "--dry-run") ? CmsMenu.Mode.DRY_RUN
++                    : CmsMenu.Mode.UPLOAD;
++            BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
++            cmsMenu.runCli(flagValue(args, "--election="), mode, in, System.out);
++            return;
++        }
+ 
+         if (hasFlag(args, "--export")) {
+             app.exportPending(null, "pending");
+@@ -96,6 +114,21 @@ public class Downloader {
+         return false;
+     }
+ 
++    /**
++     * Возвращает значение флага вида {@code --name=value} или {@code null}.
++     */
++    private static String flagValue(String[] args, String prefix) {
++        if (args == null) {
++            return null;
++        }
++        for (String arg : args) {
++            if (arg.startsWith(prefix)) {
++                return arg.substring(prefix.length());
++            }
++        }
++        return null;
++    }
++
+     /**
+      * Извлекает лимит обрабатываемых выборов из аргументов командной строки ({@code --limit=N}).
+      */
+diff --git a/src/main/java/com/vention/cmsparser/ConsoleApp.java b/src/main/java/com/vention/cmsparser/ConsoleApp.java
+index a6226df..0a94b77 100644
+--- a/src/main/java/com/vention/cmsparser/ConsoleApp.java
++++ b/src/main/java/com/vention/cmsparser/ConsoleApp.java
+@@ -32,6 +32,8 @@ public class ConsoleApp {
+ 
+     private List<RecGovScraper.ElectionInfo> cachedElections;
+ 
++    private com.vention.cmsparser.cms.CmsMenu cmsMenu;
++
+     /**
+      * Создаёт консольное приложение со стандартным вводом/выводом.
+      */
+@@ -74,6 +76,13 @@ public class ConsoleApp {
+         this.out = out;
+     }
+ 
++    /**
++     * Подключает пункт меню переноса в CMS.
++     */
++    public void setCmsMenu(com.vention.cmsparser.cms.CmsMenu cmsMenu) {
++        this.cmsMenu = cmsMenu;
++    }
++
+     /**
+      * Запускает интерактивный цикл консольного меню до выбора пункта «Выход».
+      */
+@@ -95,11 +104,18 @@ public class ConsoleApp {
+                     case "7" -> importCmsStatusesInteractive();
+                     case "8" -> verifyFiles(true);
+                     case "9" -> purgeAllInteractive();
++                    case "10" -> {
++                        if (cmsMenu == null) {
++                            out.println("Перенос в CMS не настроен.");
++                        } else {
++                            cmsMenu.runInteractive(in, out);
++                        }
++                    }
+                     case "0" -> {
+                         out.println("Выход.");
+                         return;
+                     }
+-                    default -> out.println("Неизвестная команда. Введите цифру от 0 до 9.");
++                    default -> out.println("Неизвестная команда. Введите число от 0 до 10.");
+                 }
+             } catch (Exception e) {
+                 System.err.printf("[ERROR] Ошибка выполнения команды: %s%n", e.getMessage());
+@@ -135,6 +151,7 @@ public class ConsoleApp {
+         out.println("7. Импорт статусов CMS из заполненного CSV");
+         out.println("8. Проверить целостность скачанных файлов (и восстановить битые)");
+         out.println("9. Удалить ВСЕ скачанные документы и очистить реестр");
++        out.println("10. Перенести кампании в CMS (новый сайт)");
+         out.println("0. Выход");
+     }
+ 
+@@ -536,6 +553,13 @@ public class ConsoleApp {
+                 }
+             }
+ 
++            // Порядок, группы и тексты ссылок берём из только что просканированной страницы
++            List<Placement> fresh = new ArrayList<>(docs.size());
++            for (int d = 0; d < docs.size(); d++) {
++                fresh.add(Placement.from(docs.get(d)).withOrder(d));
++            }
++            registry.syncElectionPlacements(election.url(), fresh);
++
+             // Новые размещения копятся в памяти — сохраняем реестр один раз на кампанию
+             try {
+                 registry.saveIfDirty();
+@@ -601,7 +625,7 @@ public class ConsoleApp {
+     /**
+      * Разбирает одиночный 1-based номер элемента в 0-based индекс или возвращает {@code -1}.
+      */
+-    static int parseSingleIndex(String raw, int maxSize) {
++    public static int parseSingleIndex(String raw, int maxSize) {
+         try {
+             int num = Integer.parseInt(raw.trim());
+             if (num >= 1 && num <= maxSize) {
+@@ -615,7 +639,7 @@ public class ConsoleApp {
+     /**
+      * Разбирает строку выбора номеров форматов {@code "5"}, {@code "1,3,5"} или {@code "2-6"} в список 0-based индексов.
+      */
+-    static List<Integer> parseIndexSelection(String raw, int maxSize) {
++    public static List<Integer> parseIndexSelection(String raw, int maxSize) {
+         Set<Integer> result = new LinkedHashSet<>();
+         if (raw == null || raw.isBlank()) {
+             return List.of();
+diff --git a/src/main/java/com/vention/cmsparser/DocumentRecord.java b/src/main/java/com/vention/cmsparser/DocumentRecord.java
+index 26a4914..d328438 100644
+--- a/src/main/java/com/vention/cmsparser/DocumentRecord.java
++++ b/src/main/java/com/vention/cmsparser/DocumentRecord.java
+@@ -16,6 +16,8 @@ import java.util.List;
+  * <p>{@code cmsStatus} верхнего уровня — сводный статус по всем размещениям:
+  * {@code UPLOADED}, если заведены все; {@code FAILED}, если хотя бы одно с ошибкой; иначе {@code PENDING}.
+  * {@code cmsId} верхнего уровня повторяет ID первого размещения.
++ *
++ * <p>{@code cmsMediaId} — ID медиафайла в CMS: файл загружается один раз и переиспользуется во всех размещениях.
+  */
+ @JsonIgnoreProperties(ignoreUnknown = true)
+ public record DocumentRecord(
+@@ -36,7 +38,8 @@ public record DocumentRecord(
+         CmsStatus cmsStatus,
+         String cmsId,
+         List<String> aliasUrls,
+-        List<Placement> placements
++        List<Placement> placements,
++        Long cmsMediaId
+ ) {
+     /**
+      * Нормализует коллекции и мигрирует старые записи без {@code placements}:
+@@ -47,7 +50,7 @@ public record DocumentRecord(
+         if (placements == null || placements.isEmpty()) {
+             placements = List.of(new Placement(
+                     null, url, electionYear, electionDate, electionTitle, electionUrl,
+-                    sectionTab, itemTitle, linkText,
++                    sectionTab, itemTitle, "", linkText, 0,
+                     cmsStatus == null ? CmsStatus.PENDING : cmsStatus, cmsId
+             ));
+         } else {
+@@ -73,7 +76,7 @@ public record DocumentRecord(
+                 first.url(), sha256, sizeBytes, contentType, fileName, localPath,
+                 first.electionYear(), first.electionDate(), first.electionTitle(), first.electionUrl(),
+                 first.sectionTab(), first.itemTitle(), first.linkText(),
+-                downloadedAt, CmsStatus.PENDING, null, List.of(), List.of(first)
++                downloadedAt, CmsStatus.PENDING, null, List.of(), List.of(first), null
+         );
+     }
+ 
+@@ -146,12 +149,31 @@ public record DocumentRecord(
+         return allUploaded ? CmsStatus.UPLOADED : CmsStatus.PENDING;
+     }
+ 
++    /**
++     * Возвращает копию с полностью заменённым списком размещений (не пустым).
++     */
++    public DocumentRecord withPlacements(List<Placement> newPlacements) {
++        return copy(aliasUrls, newPlacements);
++    }
++
++    /**
++     * Возвращает копию с ID медиафайла в CMS.
++     */
++    public DocumentRecord withCmsMediaId(Long newMediaId) {
++        return new DocumentRecord(
++                url, sha256, sizeBytes, contentType, fileName, localPath,
++                electionYear, electionDate, electionTitle, electionUrl,
++                sectionTab, itemTitle, linkText, downloadedAt,
++                cmsStatus, cmsId, aliasUrls, placements, newMediaId
++        );
++    }
++
+     private DocumentRecord copy(List<String> newAliases, List<Placement> newPlacements) {
+         return new DocumentRecord(
+                 url, sha256, sizeBytes, contentType, fileName, localPath,
+                 electionYear, electionDate, electionTitle, electionUrl,
+                 sectionTab, itemTitle, linkText, downloadedAt,
+-                cmsStatus, cmsId, newAliases, newPlacements
++                cmsStatus, cmsId, newAliases, newPlacements, cmsMediaId
+         );
+     }
+ }
+diff --git a/src/main/java/com/vention/cmsparser/Placement.java b/src/main/java/com/vention/cmsparser/Placement.java
+index 078586c..6b5bbb0 100644
+--- a/src/main/java/com/vention/cmsparser/Placement.java
++++ b/src/main/java/com/vention/cmsparser/Placement.java
+@@ -20,8 +20,10 @@ import java.util.HexFormat;
+  * @param electionTitle оригинальное название кампании
+  * @param electionUrl   ссылка на страницу кампании
+  * @param sectionTab    вкладка (раздел) на странице кампании
+- * @param itemTitle     заголовок пункта внутри вкладки
++ * @param itemTitle     заголовок пункта верхнего уровня внутри вкладки (группа в CMS)
++ * @param subItemTitle  заголовок вложенного пункта, если ссылка лежит во вложенном пункте, иначе пусто
+  * @param linkText      оригинальный текст ссылки на документ (название документа на сайте)
++ * @param order         порядковый номер ссылки на странице кампании (для сохранения порядка в CMS)
+  * @param cmsStatus     статус заведения этого размещения в CMS
+  * @param cmsId         ID или ссылка на карточку в CMS
+  */
+@@ -35,7 +37,9 @@ public record Placement(
+         String electionUrl,
+         String sectionTab,
+         String itemTitle,
++        String subItemTitle,
+         String linkText,
++        int order,
+         CmsStatus cmsStatus,
+         String cmsId
+ ) {
+@@ -46,6 +50,9 @@ public record Placement(
+         if (cmsStatus == null) {
+             cmsStatus = CmsStatus.PENDING;
+         }
++        if (subItemTitle == null) {
++            subItemTitle = "";
++        }
+         if (id == null || id.isBlank()) {
+             id = computeId(electionUrl, sectionTab, itemTitle, url);
+         }
+@@ -65,7 +72,7 @@ public record Placement(
+             String linkText
+     ) {
+         return new Placement(null, url, electionYear, electionDate, electionTitle, electionUrl,
+-                sectionTab, itemTitle, linkText, CmsStatus.PENDING, null);
++                sectionTab, itemTitle, "", linkText, 0, CmsStatus.PENDING, null);
+     }
+ 
+     /**
+@@ -73,7 +80,8 @@ public record Placement(
+      */
+     public static Placement from(RecGovScraper.DiscoveredDocument doc) {
+         RecGovScraper.ElectionInfo e = doc.election();
+-        return of(doc.url(), e.year(), e.date(), e.title(), e.url(), doc.sectionTab(), doc.itemTitle(), doc.linkText());
++        return new Placement(null, doc.url(), e.year(), e.date(), e.title(), e.url(), doc.sectionTab(),
++                doc.itemTitle(), doc.subItemTitle(), doc.linkText(), 0, CmsStatus.PENDING, null);
+     }
+ 
+     /**
+@@ -89,7 +97,25 @@ public record Placement(
+      */
+     public Placement withCmsStatus(CmsStatus newStatus, String newCmsId) {
+         return new Placement(id, url, electionYear, electionDate, electionTitle, electionUrl,
+-                sectionTab, itemTitle, linkText, newStatus, newCmsId);
++                sectionTab, itemTitle, subItemTitle, linkText, order, newStatus, newCmsId);
++    }
++
++    /**
++     * Возвращает копию с порядковым номером на странице.
++     */
++    public Placement withOrder(int newOrder) {
++        return new Placement(id, url, electionYear, electionDate, electionTitle, electionUrl,
++                sectionTab, itemTitle, subItemTitle, linkText, newOrder, cmsStatus, cmsId);
++    }
++
++    /**
++     * Возвращает копию с актуальными данными со страницы (заголовки, текст ссылки, порядок),
++     * сохраняя статус и ID в CMS.
++     */
++    public Placement refreshedFrom(Placement fresh) {
++        return new Placement(id, fresh.url, fresh.electionYear, fresh.electionDate, fresh.electionTitle,
++                fresh.electionUrl, fresh.sectionTab, fresh.itemTitle, fresh.subItemTitle, fresh.linkText,
++                fresh.order, cmsStatus, cmsId);
+     }
+ 
+     /**
+diff --git a/src/main/java/com/vention/cmsparser/RecGovScraper.java b/src/main/java/com/vention/cmsparser/RecGovScraper.java
+index 28c250b..d346a67 100644
+--- a/src/main/java/com/vention/cmsparser/RecGovScraper.java
++++ b/src/main/java/com/vention/cmsparser/RecGovScraper.java
+@@ -44,6 +44,9 @@ public class RecGovScraper {
+     /** Разделитель частей ключа «url | вкладка | пункт» — символ, который не встречается в тексте страниц. */
+     private static final char KEY_SEPARATOR = '\u0001';
+ 
++    private static final String ITEM_BOX = ".event_item_box";
++    private static final String ITEM_TITLE = ".with_hidden_text";
++
+     private final Set<String> docExtensions;
+ 
+     /**
+@@ -108,7 +111,7 @@ public class RecGovScraper {
+         if (mainEl != null) {
+             Element mainClone = mainEl.clone();
+             mainClone.select("header, footer, nav, .nav-pills, .taxonomy").remove();
+-            collectLinksFromContainer(mainClone, election, "Основное", "", discovered, visitedSubpages, true);
++            collectLinksFromContainer(mainClone, null, election, "Основное", "", discovered, visitedSubpages, true);
+         }
+ 
+         // 2. Собираем все AJAX-вызовы из вкладок и встроенных скриптов
+@@ -173,17 +176,21 @@ public class RecGovScraper {
+     /**
+      * Извлекает ссылки на документы из HTML-фрагмента, возвращённого AJAX-обработчиком вкладки.
+      */
+-    private void collectFromAjaxFragment(
++    void collectFromAjaxFragment(
+             Document fragment,
+             ElectionInfo election,
+             String sectionTab,
+             Map<String, DiscoveredDocument> discovered,
+             Set<String> visitedSubpages
+     ) {
+-        Elements boxes = fragment.select(".event_item_box");
+-        for (Element box : boxes) {
+-            String itemTitle = cleanText(box.selectFirst(".with_hidden_text"));
+-            collectLinksFromContainer(box, election, sectionTab, itemTitle, discovered, visitedSubpages, true);
++        // Пункты бывают вложенными: «Презентация» → «Презентация "Выборы …"» → ссылка.
++        // Группой считаем пункт верхнего уровня, заголовок вложенного сохраняем отдельно (subItemTitle).
++        for (Element box : fragment.select(ITEM_BOX)) {
++            if (closestItemBox(box.parent()) != null) {
++                continue; // вложенный пункт — его ссылки соберёт пункт верхнего уровня
++            }
++            String itemTitle = ownItemTitle(box);
++            collectLinksFromContainer(box, box, election, sectionTab, itemTitle, discovered, visitedSubpages, true);
+         }
+ 
+         // Дополнительно проверяем ссылки внутри .tab-content вне блоков .event_item_box
+@@ -191,7 +198,31 @@ public class RecGovScraper {
+         if (container == null) {
+             container = fragment.body();
+         }
+-        collectLinksFromContainer(container, election, sectionTab, "", discovered, visitedSubpages, true);
++        collectLinksFromContainer(container, null, election, sectionTab, "", discovered, visitedSubpages, true);
++    }
++
++    /**
++     * Возвращает ближайший к элементу (включая его самого) блок пункта {@code .event_item_box} или {@code null}.
++     */
++    static Element closestItemBox(Element el) {
++        for (Element cur = el; cur != null; cur = cur.parent()) {
++            if (cur.hasClass("event_item_box")) {
++                return cur;
++            }
++        }
++        return null;
++    }
++
++    /**
++     * Возвращает заголовок именно этого пункта, а не первого вложенного в него.
++     */
++    static String ownItemTitle(Element box) {
++        for (Element title : box.select(ITEM_TITLE)) {
++            if (closestItemBox(title) == box) {
++                return cleanText(title);
++            }
++        }
++        return "";
+     }
+ 
+     /**
+@@ -199,6 +230,7 @@ public class RecGovScraper {
+      */
+     private void collectLinksFromContainer(
+             Element container,
++            Element topItemBox,
+             ElectionInfo election,
+             String sectionTab,
+             String itemTitle,
+@@ -218,11 +250,14 @@ public class RecGovScraper {
+             }
+ 
+             if (UrlUtils.isDocumentUrl(absUrl, docExtensions)) {
++                Element innerBox = topItemBox == null ? null : closestItemBox(link);
++                String subItemTitle = innerBox != null && innerBox != topItemBox ? ownItemTitle(innerBox) : "";
+                 addDiscovered(discovered, new DiscoveredDocument(
+                         absUrl,
+                         election,
+                         sectionTab,
+                         itemTitle,
++                        subItemTitle,
+                         cleanText(link)
+                 ));
+             } else if (allowSubpageFollow && isFollowableInternalPage(absUrl)
+@@ -234,7 +269,7 @@ public class RecGovScraper {
+                     Element target = subMain != null ? subMain.clone() : subDoc.body().clone();
+                     target.select("header, footer, nav, .taxonomy").remove();
+                     String effectiveItemTitle = itemTitle.isEmpty() ? cleanText(link) : itemTitle;
+-                    collectLinksFromContainer(target, election, sectionTab, effectiveItemTitle,
++                    collectLinksFromContainer(target, null, election, sectionTab, effectiveItemTitle,
+                             discovered, visitedSubpages, false);
+                 } catch (IOException e) {
+                     System.err.printf("  [WARN] Не удалось прочитать вложенную страницу %s: %s%n", absUrl, e.getMessage());
+@@ -327,7 +362,7 @@ public class RecGovScraper {
+         throw lastError;
+     }
+ 
+-    private static String cleanText(Element el) {
++    static String cleanText(Element el) {
+         if (el == null) {
+             return "";
+         }
+@@ -370,8 +405,15 @@ public class RecGovScraper {
+             ElectionInfo election,
+             String sectionTab,
+             String itemTitle,
++            String subItemTitle,
+             String linkText
+     ) {
++        /**
++         * Создаёт ссылку без вложенного пункта.
++         */
++        public DiscoveredDocument(String url, ElectionInfo election, String sectionTab, String itemTitle, String linkText) {
++            this(url, election, sectionTab, itemTitle, "", linkText);
++        }
+     }
+ 
+     /**
+diff --git a/src/main/java/com/vention/cmsparser/RegistryStore.java b/src/main/java/com/vention/cmsparser/RegistryStore.java
+index c95d60f..1f11d2a 100644
+--- a/src/main/java/com/vention/cmsparser/RegistryStore.java
++++ b/src/main/java/com/vention/cmsparser/RegistryStore.java
+@@ -172,6 +172,84 @@ public class RegistryStore {
+         return true;
+     }
+ 
++    /**
++     * Приводит размещения одной кампании в соответствие с только что просканированной страницей:
++     * обновляет заголовки, тексты ссылок и порядок, добавляет новые места и убирает пропавшие со страницы
++     * (только ещё не заведённые в CMS — {@code PENDING}). Статусы и ID в CMS у совпавших мест сохраняются.
++     *
++     * @param electionUrl кампания
++     * @param fresh       места публикации в порядке следования на странице (с заполненным {@code order})
++     * @return сколько документов изменилось
++     */
++    public int syncElectionPlacements(String electionUrl, List<Placement> fresh) {
++        Map<Integer, List<Placement>> freshByDoc = new LinkedHashMap<>();
++        for (Placement p : fresh) {
++            Integer idx = indexByUrl.get(p.url());
++            if (idx != null) {
++                freshByDoc.computeIfAbsent(idx, k -> new ArrayList<>()).add(p);
++            }
++        }
++
++        int changed = 0;
++        for (int idx = 0; idx < documents.size(); idx++) {
++            DocumentRecord doc = documents.get(idx);
++            List<Placement> freshForDoc = freshByDoc.getOrDefault(idx, List.of());
++            boolean hasThisElection = doc.placements().stream().anyMatch(p -> electionUrl.equals(p.electionUrl()));
++            if (freshForDoc.isEmpty() && !hasThisElection) {
++                continue;
++            }
++
++            Map<String, Placement> existingHere = new LinkedHashMap<>();
++            List<Placement> result = new ArrayList<>();
++            for (Placement p : doc.placements()) {
++                if (electionUrl.equals(p.electionUrl())) {
++                    existingHere.put(p.id(), p);
++                } else {
++                    result.add(p);
++                }
++            }
++            for (Placement f : freshForDoc) {
++                Placement old = existingHere.remove(f.id());
++                result.add(old == null ? f : old.refreshedFrom(f));
++            }
++            // Пропавшие со страницы места: заведённые в CMS оставляем для истории, остальные убираем
++            existingHere.values().stream()
++                    .filter(p -> p.cmsStatus() != CmsStatus.PENDING)
++                    .forEach(result::add);
++
++            if (result.isEmpty() || result.equals(doc.placements())) {
++                continue;
++            }
++            documents.set(idx, doc.withPlacements(result));
++            changed++;
++        }
++        if (changed > 0) {
++            rebuildIndexes();
++            dirty = true;
++        }
++        return changed;
++    }
++
++    /**
++     * Запоминает ID медиафайла в CMS для файла с указанным SHA-256.
++     */
++    public void setCmsMediaId(String sha256, Long mediaId) {
++        Integer idx = indexBySha256.get(sha256);
++        if (idx != null) {
++            documents.set(idx, documents.get(idx).withCmsMediaId(mediaId));
++            dirty = true;
++        }
++    }
++
++    /**
++     * Возвращает размещения кампании в порядке следования на старом сайте.
++     */
++    public List<PlacedDocument> getElectionPlacementsOrdered(String electionUrl) {
++        List<PlacedDocument> list = new ArrayList<>(getPlacements(electionUrl));
++        list.sort((a, b) -> Integer.compare(a.placement().order(), b.placement().order()));
++        return list;
++    }
++
+     /**
+      * Возвращает неизменяемый список всех записей реестра.
+      */
+@@ -335,6 +413,14 @@ public class RegistryStore {
+         return true;
+     }
+ 
++    private void rebuildIndexes() {
++        List<DocumentRecord> copy = new ArrayList<>(documents);
++        boolean wasDirty = dirty;
++        resetInMemory();
++        copy.forEach(this::indexRecord);
++        dirty = wasDirty;
++    }
++
+     private void resetInMemory() {
+         documents.clear();
+         indexByUrl.clear();
+diff --git a/src/main/java/com/vention/cmsparser/cms/CmsApi.java b/src/main/java/com/vention/cmsparser/cms/CmsApi.java
+new file mode 100644
+index 0000000..f87dfbc
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/CmsApi.java
+@@ -0,0 +1,44 @@
++package com.vention.cmsparser.cms;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++
++import java.io.IOException;
++import java.nio.file.Path;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Минимальный набор операций REST API Payload CMS, нужный для переноса кампаний.
++ * Выделен в интерфейс, чтобы логику переноса можно было проверить без реальной CMS.
++ */
++public interface CmsApi {
++
++    /**
++     * Ищет документы коллекции. Условия — пары «путь where → значение», например
++     * {@code "where[title][equals]" → "…"}.
++     *
++     * @param draft {@code true} — вернуть последние черновики (для коллекций с версиями)
++     */
++    List<JsonNode> find(String collection, Map<String, String> where, int limit, int depth, boolean draft) throws IOException;
++
++    /**
++     * Возвращает документ по ID или {@code null}, если его нет.
++     */
++    JsonNode findById(String collection, long id, int depth, boolean draft) throws IOException;
++
++    /**
++     * Создаёт документ и возвращает его (поле {@code doc} ответа).
++     */
++    JsonNode create(String collection, ObjectNode body) throws IOException;
++
++    /**
++     * Обновляет документ и возвращает его.
++     */
++    JsonNode update(String collection, long id, ObjectNode body) throws IOException;
++
++    /**
++     * Загружает файл в upload-коллекцию (медиафайлы) с дополнительными полями и возвращает созданный документ.
++     */
++    JsonNode upload(String collection, Path file, String fileName, String mimeType, ObjectNode data) throws IOException;
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/CmsConfig.java b/src/main/java/com/vention/cmsparser/cms/CmsConfig.java
+new file mode 100644
+index 0000000..73670b5
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/CmsConfig.java
+@@ -0,0 +1,79 @@
++package com.vention.cmsparser.cms;
++
++import java.io.IOException;
++import java.io.Reader;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Properties;
++
++/**
++ * Настройки подключения к Payload CMS. Значения по умолчанию взяты из текущей CMS
++ * (dev-стенд, коллекции и ID из API), переопределяются файлом {@code cms.properties} в папке проекта.
++ * Логин и пароль здесь не хранятся — см. {@link CmsCredentials}.
++ *
++ * @param baseUrl          адрес CMS, например {@code https://election-cms.dev.agdt.by}
++ * @param apiPath          путь REST API, обычно {@code /api}
++ * @param campaigns        коллекция электоральных кампаний
++ * @param pages            коллекция страниц
++ * @param media            коллекция медиафайлов
++ * @param eventTypes       коллекция типов событий
++ * @param users            коллекция пользователей (для входа)
++ * @param mediaFolderId    ID папки «Календарь выборов и референдумов документы»
++ * @param displayModeId    ID режима отображения «Межэлекторальный»
++ * @param groupLevel       {@code item} — группа = пункт верхнего уровня, {@code subItem} — вложенный пункт
++ * @param normalizeCaps    приводить ли «ЗАГЛАВНЫЕ» названия к обычному регистру
++ * @param publish          публиковать страницы сразу ({@code true}) или оставлять черновиком
++ */
++public record CmsConfig(
++        String baseUrl,
++        String apiPath,
++        String campaigns,
++        String pages,
++        String media,
++        String eventTypes,
++        String users,
++        long mediaFolderId,
++        long displayModeId,
++        String groupLevel,
++        boolean normalizeCaps,
++        boolean publish
++) {
++
++    /**
++     * Загружает настройки из файла (если он есть) поверх значений по умолчанию.
++     */
++    public static CmsConfig load(Path file) throws IOException {
++        Properties p = new Properties();
++        if (file != null && Files.isRegularFile(file)) {
++            try (Reader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
++                p.load(r);
++            }
++        }
++        return new CmsConfig(
++                trimSlash(p.getProperty("cms.baseUrl", "https://election-cms.dev.agdt.by")),
++                p.getProperty("cms.apiPath", "/api"),
++                p.getProperty("cms.collection.campaigns", "election-campaigns"),
++                p.getProperty("cms.collection.pages", "pages"),
++                p.getProperty("cms.collection.media", "media"),
++                p.getProperty("cms.collection.eventTypes", "event-types"),
++                p.getProperty("cms.collection.users", "users"),
++                Long.parseLong(p.getProperty("cms.media.folderId", "16")),
++                Long.parseLong(p.getProperty("cms.page.displayModeId", "1")),
++                p.getProperty("cms.groupLevel", "item"),
++                Boolean.parseBoolean(p.getProperty("cms.normalizeCaps", "true")),
++                Boolean.parseBoolean(p.getProperty("cms.publish", "true"))
++        );
++    }
++
++    /**
++     * Полный адрес REST API без завершающего слеша.
++     */
++    public String apiBase() {
++        return baseUrl + (apiPath.startsWith("/") ? apiPath : "/" + apiPath);
++    }
++
++    private static String trimSlash(String s) {
++        return s.endsWith("/") ? s.substring(0, s.length() - 1) : s;
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/CmsCredentials.java b/src/main/java/com/vention/cmsparser/cms/CmsCredentials.java
+new file mode 100644
+index 0000000..38dec89
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/CmsCredentials.java
+@@ -0,0 +1,74 @@
++package com.vention.cmsparser.cms;
++
++import java.io.BufferedReader;
++import java.io.Console;
++import java.io.IOException;
++import java.io.PrintStream;
++import java.util.Arrays;
++
++/**
++ * Авторизация в CMS. Логин/пароль нигде не сохраняются. Порядок:
++ * <ol>
++ *     <li>переменная окружения {@code CMS_TOKEN} — значение cookie {@code payload-token} из браузера
++ *     (если вход в CMS идёт через SSO и пароля нет);</li>
++ *     <li>переменные {@code CMS_EMAIL} и {@code CMS_PASSWORD};</li>
++ *     <li>вопрос в консоли (пароль вводится скрыто, если консоль это поддерживает).</li>
++ * </ol>
++ */
++public final class CmsCredentials {
++
++    private CmsCredentials() {
++    }
++
++    /**
++     * Авторизует клиент и возвращает email вошедшего пользователя.
++     */
++    public static String authenticate(PayloadClient client, BufferedReader in, PrintStream out) throws IOException {
++        String token = System.getenv("CMS_TOKEN");
++        if (token != null && !token.isBlank()) {
++            client.useToken(token);
++            return client.whoAmI();
++        }
++
++        String email = System.getenv("CMS_EMAIL");
++        String password = System.getenv("CMS_PASSWORD");
++        if (email != null && !email.isBlank() && password != null && !password.isEmpty()) {
++            client.login(email, password.toCharArray());
++            return client.whoAmI();
++        }
++
++        out.print("Email пользователя CMS (Enter — ввести токен payload-token): ");
++        out.flush();
++        String inputEmail = in.readLine();
++        if (inputEmail == null) {
++            throw new IOException("Вход отменён");
++        }
++        if (inputEmail.isBlank()) {
++            char[] t = readSecret(in, out, "Токен (cookie payload-token): ");
++            client.useToken(new String(t));
++            Arrays.fill(t, ' ');
++            return client.whoAmI();
++        }
++        char[] pass = readSecret(in, out, "Пароль: ");
++        try {
++            client.login(inputEmail.trim(), pass);
++        } finally {
++            Arrays.fill(pass, ' ');
++        }
++        return client.whoAmI();
++    }
++
++    private static char[] readSecret(BufferedReader in, PrintStream out, String prompt) throws IOException {
++        Console console = System.console();
++        if (console != null) {
++            char[] secret = console.readPassword(prompt);
++            if (secret != null) {
++                return secret;
++            }
++        }
++        out.print(prompt + "(ввод будет виден — лучше запускать из терминала или задать переменные окружения) ");
++        out.flush();
++        String line = in.readLine();
++        return line == null ? new char[0] : line.toCharArray();
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/CmsMenu.java b/src/main/java/com/vention/cmsparser/cms/CmsMenu.java
+new file mode 100644
+index 0000000..4c0e07d
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/CmsMenu.java
+@@ -0,0 +1,175 @@
++package com.vention.cmsparser.cms;
++
++import com.vention.cmsparser.ConsoleApp;
++import com.vention.cmsparser.FileDownloader;
++import com.vention.cmsparser.RegistryStore;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.PrintStream;
++import java.nio.file.Path;
++import java.time.LocalDate;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++
++/**
++ * Запуск переноса кампаний в CMS: из меню консольного приложения и из командной строки.
++ */
++public class CmsMenu {
++
++    /** Режим запуска. */
++    public enum Mode {
++        /** План без обращения к CMS (ничего не читается и не пишется). */
++        OFFLINE_DRY_RUN,
++        /** План с проверкой, что уже есть в CMS (только чтение). */
++        DRY_RUN,
++        /** Реальный перенос. */
++        UPLOAD
++    }
++
++    private final RegistryStore registry;
++    private final FileDownloader files;
++    private final Path projectDir;
++
++    public CmsMenu(RegistryStore registry, FileDownloader files, Path projectDir) {
++        this.registry = registry;
++        this.files = files;
++        this.projectDir = projectDir;
++    }
++
++    /**
++     * Интерактивный выбор кампаний и режима.
++     */
++    public void runInteractive(BufferedReader in, PrintStream out) throws IOException {
++        List<RegistryStore.ElectionSummary> summaries = registry.getElectionSummaries();
++        if (summaries.isEmpty()) {
++            out.println("\nРеестр пуст — сначала скачайте документы.");
++            return;
++        }
++        out.println("\n--- Перенос в CMS: кампании из реестра ---");
++        for (int i = 0; i < summaries.size(); i++) {
++            RegistryStore.ElectionSummary s = summaries.get(i);
++            out.printf("%2d. [%s] %s — мест: %d (в CMS: %d, ждут: %d)%n", i + 1, s.electionYear(), s.electionTitle(),
++                    s.totalDocs(), s.uploadedCount(), s.pendingCount() + s.failedCount());
++        }
++        String sel = prompt(in, out, "\nНомера кампаний (например 5 или 1,3,8-10; all — все; Enter — отмена): ");
++        if (sel == null || sel.isBlank()) {
++            return;
++        }
++        List<Integer> idx = "all".equalsIgnoreCase(sel.trim())
++                ? rangeAll(summaries.size())
++                : ConsoleApp.parseIndexSelection(sel, summaries.size());
++        if (idx.isEmpty()) {
++            out.println("Не распознано ни одного номера.");
++            return;
++        }
++        out.println("Режим:");
++        out.println("  1. Пробный без CMS — только план в JSON (ничего не отправляется)");
++        out.println("  2. Пробный с проверкой CMS — вход, поиск существующих записей, план в JSON (ничего не меняется)");
++        out.println("  3. Перенести в CMS");
++        String m = prompt(in, out, "Выбор: ");
++        Mode mode = switch (m == null ? "" : m.trim()) {
++            case "1" -> Mode.OFFLINE_DRY_RUN;
++            case "2" -> Mode.DRY_RUN;
++            case "3" -> Mode.UPLOAD;
++            default -> null;
++        };
++        if (mode == null) {
++            out.println("Отменено.");
++            return;
++        }
++        List<String> urls = new ArrayList<>();
++        idx.forEach(i -> urls.add(summaries.get(i).electionUrl()));
++        run(urls, mode, in, out, true);
++    }
++
++    /**
++     * Запуск из командной строки: {@code --cms-upload [--dry-run|--offline] [--election=часть-url]}.
++     */
++    public void runCli(String electionFilter, Mode mode, BufferedReader in, PrintStream out) throws IOException {
++        List<String> urls = new ArrayList<>();
++        for (RegistryStore.ElectionSummary s : registry.getElectionSummaries()) {
++            if (electionFilter == null || s.electionUrl().toLowerCase(Locale.ROOT).contains(electionFilter.toLowerCase(Locale.ROOT))) {
++                urls.add(s.electionUrl());
++            }
++        }
++        if (urls.isEmpty()) {
++            out.println("Нет кампаний для переноса" + (electionFilter == null ? "" : " по фильтру «" + electionFilter + "»"));
++            return;
++        }
++        run(urls, mode, in, out, false);
++    }
++
++    private void run(List<String> electionUrls, Mode mode, BufferedReader in, PrintStream out, boolean confirm)
++            throws IOException {
++        CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));
++        TabMapping tabs = TabMapping.load(projectDir.resolve("cms-tabs.txt"));
++        PayloadClient client = null;
++
++        if (mode != Mode.OFFLINE_DRY_RUN) {
++            out.println("CMS: " + config.baseUrl());
++            client = new PayloadClient(config);
++            String user = CmsCredentials.authenticate(client, in, out);
++            out.println("Вход выполнен: " + user);
++        }
++        if (mode == Mode.UPLOAD && confirm) {
++            String ok = prompt(in, out, String.format(
++                    "Будет изменено в CMS %s кампаний: %d. %s Продолжить? (да/нет): ",
++                    config.baseUrl(), electionUrls.size(),
++                    config.publish() ? "Страницы будут ОПУБЛИКОВАНЫ." : "Страницы останутся черновиками."));
++            if (ok == null || !ok.trim().equalsIgnoreCase("да")) {
++                out.println("Отменено, в CMS ничего не изменено.");
++                return;
++            }
++        }
++
++        CmsUploader uploader = new CmsUploader(config, client, registry, files, tabs,
++                projectDir.resolve("cms-export").resolve("dry-run"), out, LocalDate.now());
++        boolean dry = mode != Mode.UPLOAD;
++        int ok = 0;
++        int failed = 0;
++        int skipped = 0;
++        for (int i = 0; i < electionUrls.size(); i++) {
++            String url = electionUrls.get(i);
++            out.printf("%n[%d/%d] %s%n", i + 1, electionUrls.size(), url);
++            CmsUploader.Result r = uploader.upload(url, dry);
++            switch (r.outcome()) {
++                case FAILED -> {
++                    failed++;
++                    System.err.printf("  [ОШИБКА] %s: %s%n", r.title(), r.message());
++                }
++                case SKIPPED -> {
++                    skipped++;
++                    out.printf("  [ПРОПУЩЕНО] %s: %s%n", r.title(), r.message());
++                }
++                default -> {
++                    ok++;
++                    out.printf("  [%s] %s: %s%n", r.outcome(), r.title(), r.message());
++                    if (r.pageId() != null && !dry) {
++                        out.printf("  Страница: %s/collections/%s/%d%n", config.baseUrl(), config.pages(), r.pageId());
++                    }
++                }
++            }
++        }
++        out.printf("%n=== Перенос в CMS (%s) === успешно: %d, пропущено: %d, ошибок: %d%n",
++                dry ? "пробный режим" : "реальный", ok, skipped, failed);
++        if (dry) {
++            out.println("Планы: " + projectDir.resolve("cms-export").resolve("dry-run").toAbsolutePath());
++        }
++    }
++
++    private static List<Integer> rangeAll(int n) {
++        List<Integer> l = new ArrayList<>(n);
++        for (int i = 0; i < n; i++) {
++            l.add(i);
++        }
++        return l;
++    }
++
++    private static String prompt(BufferedReader in, PrintStream out, String text) throws IOException {
++        out.print(text);
++        out.flush();
++        return in.readLine();
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/CmsUploader.java b/src/main/java/com/vention/cmsparser/cms/CmsUploader.java
+new file mode 100644
+index 0000000..980d95e
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/CmsUploader.java
+@@ -0,0 +1,513 @@
++package com.vention.cmsparser.cms;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.fasterxml.jackson.databind.SerializationFeature;
++import com.fasterxml.jackson.databind.node.ArrayNode;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++import com.vention.cmsparser.CmsStatus;
++import com.vention.cmsparser.DocumentRecord;
++import com.vention.cmsparser.FileDownloader;
++import com.vention.cmsparser.Placement;
++import com.vention.cmsparser.RegistryStore;
++import com.vention.cmsparser.UrlUtils;
++
++import java.io.IOException;
++import java.io.PrintStream;
++import java.net.URLDecoder;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * Переносит одну кампанию со старого сайта в Payload CMS по тому же флоу, что и вручную:
++ * <ol>
++ *     <li>ищет электоральную кампанию (по названию и году) — чтобы не создать дубль;</li>
++ *     <li>загружает файлы в «Медиафайлы» (папка «Календарь выборов и референдумов документы»),
++ *     переиспользуя уже загруженные;</li>
++ *     <li>создаёт страницу кампании: пункты навигации с якорями и блоки «Список документов» по группам
++ *     с оригинальными названиями; если страница уже есть — добавляет только отсутствующие блоки,
++ *     существующие не трогает;</li>
++ *     <li>создаёт кампанию (или привязывает к ней страницу) и публикует;</li>
++ *     <li>отмечает перенесённые места в {@code registry.json} как {@code UPLOADED}.</li>
++ * </ol>
++ * В пробном режиме (dry-run) в CMS ничего не пишется: план сохраняется в JSON для проверки.
++ */
++public class CmsUploader {
++
++    private static final String BLOCK_TYPE = "documentList";
++
++    private final CmsConfig config;
++    private final CmsApi api;
++    private final RegistryStore registry;
++    private final FileDownloader files;
++    private final TabMapping tabs;
++    private final Path dryRunDir;
++    private final PrintStream out;
++    private final LocalDate today;
++    private final ObjectMapper mapper = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
++
++    private List<JsonNode> eventTypesCache;
++
++    /**
++     * @param api       клиент CMS; {@code null} — только пробный режим без обращения к CMS
++     * @param dryRunDir куда складывать планы пробного режима
++     */
++    public CmsUploader(CmsConfig config, CmsApi api, RegistryStore registry, FileDownloader files,
++                       TabMapping tabs, Path dryRunDir, PrintStream out, LocalDate today) {
++        this.config = config;
++        this.api = api;
++        this.registry = registry;
++        this.files = files;
++        this.tabs = tabs;
++        this.dryRunDir = dryRunDir;
++        this.out = out;
++        this.today = today;
++    }
++
++    // ------------------------------------------------------------------ план страницы
++
++    /** Документ в группе блока. */
++    public record PlannedDoc(RegistryStore.PlacedDocument source, String name) {
++    }
++
++    /** Группа документов («Сообщения», «Указ Президента…»). */
++    public record PlannedGroup(String title, List<PlannedDoc> documents) {
++    }
++
++    /** Блок «Список документов» с пунктом навигации. */
++    public record PlannedBlock(TabMapping.Tab tab, List<String> oldTabNames, List<PlannedGroup> groups) {
++        int documentCount() {
++            return groups.stream().mapToInt(g -> g.documents().size()).sum();
++        }
++    }
++
++    /** Данные кампании для CMS. */
++    public record PlannedCampaign(String title, String yearText, String dateLabel, DateLabelParser.DateRange dates,
++                                  String electionUrl) {
++    }
++
++    /**
++     * Строит блоки страницы из размещений кампании (в порядке старого сайта).
++     * Вкладки, сведённые к одному якорю, объединяются в один блок.
++     */
++    public List<PlannedBlock> planBlocks(List<RegistryStore.PlacedDocument> placements) {
++        Map<String, TabMapping.Tab> tabByAnchor = new LinkedHashMap<>();
++        Map<String, Set<String>> oldNames = new LinkedHashMap<>();
++        Map<String, Map<String, List<PlannedDoc>>> groups = new LinkedHashMap<>();
++        Map<String, Set<String>> seen = new LinkedHashMap<>();
++
++        for (RegistryStore.PlacedDocument pd : placements) {
++            Placement p = pd.placement();
++            TabMapping.Tab tab = tabs.resolve(p.sectionTab());
++            tabByAnchor.putIfAbsent(tab.anchor(), tab);
++            oldNames.computeIfAbsent(tab.anchor(), k -> new LinkedHashSet<>()).add(p.sectionTab());
++
++            String name = documentName(pd);
++            String group = groupTitle(p, name);
++            // Один и тот же файл в одной группе — один раз
++            String dedupKey = group + '\u0001' + pd.document().sha256();
++            if (!seen.computeIfAbsent(tab.anchor(), k -> new HashSet<>()).add(dedupKey)) {
++                continue;
++            }
++            groups.computeIfAbsent(tab.anchor(), k -> new LinkedHashMap<>())
++                    .computeIfAbsent(group, k -> new ArrayList<>())
++                    .add(new PlannedDoc(pd, name));
++        }
++
++        List<PlannedBlock> blocks = new ArrayList<>();
++        for (Map.Entry<String, TabMapping.Tab> e : tabByAnchor.entrySet()) {
++            List<PlannedGroup> g = new ArrayList<>();
++            groups.get(e.getKey()).forEach((title, docs) -> g.add(new PlannedGroup(title, docs)));
++            blocks.add(new PlannedBlock(e.getValue(), List.copyOf(oldNames.get(e.getKey())), g));
++        }
++        return blocks;
++    }
++
++    /**
++     * Данные кампании из первого размещения.
++     */
++    public PlannedCampaign planCampaign(List<RegistryStore.PlacedDocument> placements) {
++        Placement p = placements.getFirst().placement();
++        DateLabelParser.DateRange dates = DateLabelParser.parse(p.electionYear(), p.electionDate(), today);
++        return new PlannedCampaign(clean(p.electionTitle()), p.electionYear(), clean(p.electionDate()), dates, p.electionUrl());
++    }
++
++    private String documentName(RegistryStore.PlacedDocument pd) {
++        Placement p = pd.placement();
++        String link = clean(p.linkText());
++        String sub = clean(p.subItemTitle());
++        // Ссылка бывает короткой («Презентация»), а полное название — в заголовке вложенного пункта
++        boolean preferSub = !sub.isEmpty() && (link.isEmpty()
++                || (sub.length() > link.length() && sub.toLowerCase(Locale.ROOT).startsWith(link.toLowerCase(Locale.ROOT))));
++        String raw = preferSub ? sub : firstNonBlank(link, sub, p.itemTitle(), pd.document().fileName());
++        return config.normalizeCaps() ? TextNormalizer.normalizeCaps(raw) : clean(raw);
++    }
++
++    private String groupTitle(Placement p, String docName) {
++        String raw = "subItem".equalsIgnoreCase(config.groupLevel())
++                ? firstNonBlank(p.subItemTitle(), p.itemTitle())
++                : firstNonBlank(p.itemTitle(), p.subItemTitle());
++        if (raw.isBlank()) {
++            return docName;
++        }
++        return config.normalizeCaps() ? TextNormalizer.normalizeCaps(raw) : clean(raw);
++    }
++
++    // ------------------------------------------------------------------ перенос
++
++    /** Итог переноса кампании. */
++    public enum Outcome { CREATED, UPDATED, SKIPPED, DRY_RUN, FAILED }
++
++    /** Результат по одной кампании. */
++    public record Result(String title, Outcome outcome, String message, Long campaignId, Long pageId,
++                         int blocksAdded, int documentsAdded, int filesUploaded) {
++    }
++
++    /**
++     * Переносит кампанию; ошибки не пробрасываются, а возвращаются в результате.
++     */
++    public Result upload(String electionUrl, boolean dryRun) {
++        List<RegistryStore.PlacedDocument> placements = registry.getElectionPlacementsOrdered(electionUrl);
++        if (placements.isEmpty()) {
++            return new Result(electionUrl, Outcome.SKIPPED, "в реестре нет документов кампании", null, null, 0, 0, 0);
++        }
++        PlannedCampaign campaign = planCampaign(placements);
++        try {
++            return doUpload(campaign, planBlocks(placements), dryRun);
++        } catch (Exception e) {
++            return new Result(campaign.title(), Outcome.FAILED, e.getMessage(), null, null, 0, 0, 0);
++        }
++    }
++
++    private Result doUpload(PlannedCampaign campaign, List<PlannedBlock> blocks, boolean dryRun) throws IOException {
++        if (!dryRun && api == null) {
++            throw new IllegalStateException("Нет подключения к CMS");
++        }
++        if (campaign.dates().approximate()) {
++            out.printf("  [!] Дата «%s» разобрана приблизительно → %s%s — проверьте в CMS%n", campaign.dateLabel(),
++                    campaign.dates().start(), campaign.dates().end() == null ? "" : " … " + campaign.dates().end());
++        }
++
++        // 1. Кампания и её страница в CMS
++        JsonNode existingCampaign = api == null ? null : findCampaign(campaign);
++        Long campaignId = existingCampaign == null ? null : existingCampaign.get("id").asLong();
++        Long pageId = existingCampaign == null ? null : relationId(existingCampaign.get("page"));
++
++        String slug = Slugify.slugify(campaign.title()) + "-" + campaign.dates().start().getYear();
++        if (pageId == null && api != null) {
++            // Страница могла остаться от прошлого (прерванного) запуска — ищем по нашему слагу
++            List<JsonNode> bySlug = api.find(config.pages(), Map.of("where[slug][equals]", slug), 1, 0, true);
++            if (!bySlug.isEmpty()) {
++                pageId = bySlug.getFirst().get("id").asLong();
++            }
++        }
++        JsonNode existingPage = pageId == null || api == null ? null : api.findById(config.pages(), pageId, 0, true);
++
++        // 2. Какие блоки добавлять: на существующей странице — только отсутствующие якоря
++        Set<String> existingAnchors = new HashSet<>();
++        if (existingPage != null) {
++            existingPage.path("layout").forEach(b -> existingAnchors.add(b.path("anchor").asText()));
++        }
++        List<PlannedBlock> toAdd = blocks.stream().filter(b -> !existingAnchors.contains(b.tab().anchor())).toList();
++        if (existingPage != null && toAdd.isEmpty()) {
++            return new Result(campaign.title(), Outcome.SKIPPED,
++                    "страница уже содержит все разделы (id " + pageId + ")", campaignId, pageId, 0, 0, 0);
++        }
++
++        // 3. Медиафайлы
++        Map<String, Long> mediaBySha = new LinkedHashMap<>();
++        List<String> toUploadNames = new ArrayList<>();
++        int uploaded = 0;
++        for (PlannedBlock b : toAdd) {
++            for (PlannedGroup g : b.groups()) {
++                for (PlannedDoc d : g.documents()) {
++                    DocumentRecord doc = d.source().document();
++                    if (mediaBySha.containsKey(doc.sha256())) {
++                        continue;
++                    }
++                    Long mediaId = findExistingMedia(doc);
++                    if (mediaId == null) {
++                        if (dryRun) {
++                            toUploadNames.add(uploadFileName(doc));
++                            mediaId = -(long) toUploadNames.size(); // заглушка для плана
++                        } else {
++                            mediaId = uploadMedia(doc, d.name());
++                            uploaded++;
++                        }
++                    }
++                    mediaBySha.put(doc.sha256(), mediaId);
++                }
++            }
++        }
++
++        // 4. Тело страницы (новой или дополнения к существующей)
++        ObjectNode pageBody = buildPageBody(campaign, toAdd, mediaBySha, existingPage, slug);
++        ObjectNode campaignBody = existingCampaign == null ? buildCampaignBody(campaign) : null;
++        int docsAdded = toAdd.stream().mapToInt(PlannedBlock::documentCount).sum();
++
++        if (dryRun) {
++            Path plan = writeDryRun(campaign, slug, existingCampaign, existingPage, pageBody, campaignBody, toUploadNames);
++            return new Result(campaign.title(), Outcome.DRY_RUN,
++                    (existingCampaign == null ? "кампания будет создана" : "кампания найдена (id " + campaignId + ")")
++                            + (existingPage == null ? ", страница будет создана" : ", страница будет дополнена (id " + pageId + ")")
++                            + ", новых файлов: " + toUploadNames.size() + " → план: " + plan.toAbsolutePath(),
++                    campaignId, pageId, toAdd.size(), docsAdded, 0);
++        }
++
++        JsonNode page = existingPage == null
++                ? api.create(config.pages(), pageBody)
++                : api.update(config.pages(), pageId, pageBody);
++        pageId = page.get("id").asLong();
++
++        if (existingCampaign == null) {
++            campaignBody.put("page", pageId);
++            campaignId = api.create(config.campaigns(), campaignBody).get("id").asLong();
++        } else if (relationId(existingCampaign.get("page")) == null) {
++            ObjectNode link = mapper.createObjectNode();
++            link.put("page", pageId);
++            api.update(config.campaigns(), campaignId, link);
++        }
++
++        // 5. Отмечаем перенесённое в реестре
++        for (PlannedBlock b : toAdd) {
++            for (PlannedGroup g : b.groups()) {
++                for (PlannedDoc d : g.documents()) {
++                    registry.updatePlacementCmsStatus(d.source().placement().id(), CmsStatus.UPLOADED,
++                            "pages/" + pageId + "#" + b.tab().anchor());
++                }
++            }
++        }
++        registry.save();
++
++        return new Result(campaign.title(), existingPage == null && existingCampaign == null ? Outcome.CREATED : Outcome.UPDATED,
++                "блоков: " + toAdd.size() + ", документов: " + docsAdded + ", загружено файлов: " + uploaded,
++                campaignId, pageId, toAdd.size(), docsAdded, uploaded);
++    }
++
++    // ------------------------------------------------------------------ тела запросов
++
++    ObjectNode buildPageBody(PlannedCampaign campaign, List<PlannedBlock> toAdd, Map<String, Long> mediaBySha,
++                             JsonNode existingPage, String slug) {
++        ObjectNode body = mapper.createObjectNode();
++        ArrayNode nav = body.putArray("anchorNav");
++        ArrayNode layout = body.putArray("layout");
++
++        if (existingPage == null) {
++            body.put("title", campaign.title());
++            ObjectNode hero = body.putObject("pageHero");
++            hero.put("variant", "none");
++            hero.putArray("breadcrumbs");
++            body.putArray("displayModes").add(config.displayModeId());
++            body.put("publishedAt", Instant.now().toString());
++            body.put("slug", slug);
++            body.put("generateSlug", false);
++        } else {
++            // Сохраняем всё, что уже есть на странице, и дописываем новое в конец
++            existingPage.path("anchorNav").forEach(n -> nav.add(n.deepCopy()));
++            existingPage.path("layout").forEach(b -> layout.add(b.deepCopy()));
++        }
++
++        Set<String> navAnchors = new HashSet<>();
++        nav.forEach(n -> navAnchors.add(n.path("anchor").asText()));
++        for (PlannedBlock b : toAdd) {
++            if (navAnchors.add(b.tab().anchor())) {
++                ObjectNode item = nav.addObject();
++                item.put("anchor", b.tab().anchor());
++                item.put("label", b.tab().label());
++            }
++            layout.add(buildBlock(b, mediaBySha));
++        }
++        body.put("_status", config.publish() ? "published" : "draft");
++        return body;
++    }
++
++    private ObjectNode buildBlock(PlannedBlock b, Map<String, Long> mediaBySha) {
++        ObjectNode block = mapper.createObjectNode();
++        block.put("blockType", BLOCK_TYPE);
++        block.put("blockName", b.tab().label());
++        block.put("anchor", b.tab().anchor());
++        block.put("layout", "groups");
++        block.putNull("title");
++        block.put("subtitle", b.tab().label());
++        block.putNull("text");
++        block.putArray("documents");
++        ArrayNode groups = block.putArray("groups");
++        for (PlannedGroup g : b.groups()) {
++            ObjectNode group = groups.addObject();
++            group.put("title", g.title());
++            ArrayNode docs = group.putArray("documents");
++            for (PlannedDoc d : g.documents()) {
++                ObjectNode doc = docs.addObject();
++                doc.put("name", d.name());
++                doc.put("file", mediaBySha.get(d.source().document().sha256()));
++            }
++        }
++        return block;
++    }
++
++    ObjectNode buildCampaignBody(PlannedCampaign campaign) throws IOException {
++        ObjectNode body = mapper.createObjectNode();
++        body.put("title", campaign.title());
++        body.put("date", DateLabelParser.toCmsDate(campaign.dates().start()));
++        if (campaign.dates().end() == null) {
++            body.putNull("dateEnd");
++        } else {
++            body.put("dateEnd", DateLabelParser.toCmsDate(campaign.dates().end()));
++        }
++        body.put("dateLabel", campaign.dateLabel());
++        body.putArray("stages");
++        Long typeId = api == null ? null : findEventType(campaign.title());
++        if (typeId == null) {
++            if (api != null) {
++                throw new IOException("Не найден «Тип события» для «" + campaign.title()
++                        + "» — создайте его в CMS («Типы событий») и повторите");
++            }
++            body.putNull("type");
++        } else {
++            body.put("type", typeId);
++        }
++        return body;
++    }
++
++    // ------------------------------------------------------------------ поиск в CMS
++
++    private JsonNode findCampaign(PlannedCampaign campaign) throws IOException {
++        int year = campaign.dates().start().getYear();
++        Map<String, String> where = new LinkedHashMap<>();
++        where.put("where[title][equals]", campaign.title());
++        where.put("where[date][greater_than_equal]", year + "-01-01T00:00:00.000Z");
++        where.put("where[date][less_than]", (year + 1) + "-01-01T00:00:00.000Z");
++        List<JsonNode> found = api.find(config.campaigns(), where, 5, 0, false);
++        if (found.size() > 1) {
++            throw new IOException("В CMS несколько кампаний «" + campaign.title() + "» за " + year + " — уберите дубль");
++        }
++        if (found.size() == 1) {
++            return found.getFirst();
++        }
++        // Дата в CMS могла быть заведена иначе — пробуем только по названию, если оно уникально
++        List<JsonNode> byTitle = api.find(config.campaigns(), Map.of("where[title][equals]", campaign.title()), 2, 0, false);
++        return byTitle.size() == 1 ? byTitle.getFirst() : null;
++    }
++
++    private Long findEventType(String title) throws IOException {
++        if (eventTypesCache == null) {
++            eventTypesCache = api.find(config.eventTypes(), Map.of(), 500, 0, false);
++        }
++        String t = title.toLowerCase(Locale.ROOT);
++        JsonNode best = null;
++        for (JsonNode type : eventTypesCache) {
++            String name = type.path("name").asText("").toLowerCase(Locale.ROOT).trim();
++            if (name.equals(t)) {
++                return type.get("id").asLong();
++            }
++            if (!name.isEmpty() && t.startsWith(name)
++                    && (best == null || name.length() > best.path("name").asText("").length())) {
++                best = type;
++            }
++        }
++        return best == null ? null : best.get("id").asLong();
++    }
++
++    private Long findExistingMedia(DocumentRecord doc) throws IOException {
++        if (doc.cmsMediaId() != null && doc.cmsMediaId() > 0) {
++            return doc.cmsMediaId();
++        }
++        if (api == null) {
++            return null;
++        }
++        String name = uploadFileName(doc);
++        List<JsonNode> found = api.find(config.media(), Map.of("where[filename][equals]", name), 5, 0, false);
++        for (JsonNode m : found) {
++            if (m.path("filesize").asLong(-1) == doc.sizeBytes()) {
++                long id = m.get("id").asLong();
++                registry.setCmsMediaId(doc.sha256(), id);
++                return id;
++            }
++        }
++        return null;
++    }
++
++    private Long uploadMedia(DocumentRecord doc, String alt) throws IOException {
++        Path file = files.resolveLocalPath(doc.localPath());
++        if (!Files.isRegularFile(file)) {
++            throw new IOException("Нет файла на диске: " + doc.localPath() + " (пункт 8 меню восстановит его)");
++        }
++        ObjectNode data = mapper.createObjectNode();
++        data.put("alt", alt);
++        data.put("folder", config.mediaFolderId());
++        String name = uploadFileName(doc);
++        out.printf("    ↑ %s (%d КБ)%n", name, Math.max(1, doc.sizeBytes() / 1024));
++        JsonNode media = api.upload(config.media(), file, name, doc.contentType(), data);
++        long id = media.get("id").asLong();
++        registry.setCmsMediaId(doc.sha256(), id);
++        registry.save(); // чтобы при сбое повторный запуск не загрузил файл второй раз
++        return id;
++    }
++
++    /** Имя файла как на старом сайте (последний сегмент URL), как и при ручном переносе. */
++    static String uploadFileName(DocumentRecord doc) {
++        String fromUrl = UrlUtils.extractFileNameFromUrl(doc.url());
++        try {
++            fromUrl = URLDecoder.decode(fromUrl, StandardCharsets.UTF_8);
++        } catch (IllegalArgumentException ignored) {
++        }
++        String name = UrlUtils.sanitizeFileName(fromUrl, 120);
++        return name.contains(".") ? name : doc.fileName();
++    }
++
++    private Path writeDryRun(PlannedCampaign campaign, String slug, JsonNode existingCampaign, JsonNode existingPage,
++                             ObjectNode pageBody, ObjectNode campaignBody, List<String> toUpload) throws IOException {
++        Files.createDirectories(dryRunDir);
++        ObjectNode plan = mapper.createObjectNode();
++        plan.put("oldSiteUrl", campaign.electionUrl());
++        plan.put("campaignAction", existingCampaign == null ? "create" : "use existing id " + existingCampaign.get("id").asText());
++        plan.put("pageAction", existingPage == null ? "create" : "append blocks to id " + existingPage.get("id").asText());
++        ArrayNode up = plan.putArray("mediaToUpload");
++        toUpload.forEach(up::add);
++        plan.put("note", "Отрицательные file-ID — заглушки файлов, которые будут загружены");
++        if (campaignBody != null) {
++            plan.set("campaign", campaignBody);
++        }
++        plan.set("page", pageBody);
++        Path file = dryRunDir.resolve(UrlUtils.sanitizePathSegment(slug, 150) + ".json");
++        mapper.writeValue(file.toFile(), plan);
++        return file;
++    }
++
++    // ------------------------------------------------------------------ утилиты
++
++    private static Long relationId(JsonNode rel) {
++        if (rel == null || rel.isNull() || rel.isMissingNode()) {
++            return null;
++        }
++        if (rel.isNumber()) {
++            return rel.asLong();
++        }
++        JsonNode id = rel.get("id");
++        return id == null || id.isNull() ? null : id.asLong();
++    }
++
++    private static String firstNonBlank(String... values) {
++        for (String v : values) {
++            if (v != null && !v.isBlank()) {
++                return v;
++            }
++        }
++        return "";
++    }
++
++    private static String clean(String s) {
++        return s == null ? "" : s.replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/DateLabelParser.java b/src/main/java/com/vention/cmsparser/cms/DateLabelParser.java
+new file mode 100644
+index 0000000..01925c4
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/DateLabelParser.java
+@@ -0,0 +1,143 @@
++package com.vention.cmsparser.cms;
++
++import java.time.LocalDate;
++import java.time.YearMonth;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * Разбирает подпись даты со старого сайта («23 сентября», «с 30 июня по 30 сентября»,
++ * «первый тур 15 октября второй тур 29 октября», «1-10 апреля», «С декабря 1996 г. по январь 1997 г.»)
++ * в даты начала и окончания для CMS.
++ *
++ * <p>Правила:
++ * <ul>
++ *     <li>одна дата → {@code date}, {@code dateEnd = null};</li>
++ *     <li>несколько дат или диапазон → первая в {@code date}, последняя в {@code dateEnd};</li>
++ *     <li>указаны только месяцы → первый день первого месяца и последний день последнего (помечается как приблизительная);</li>
++ *     <li>дату разобрать не удалось → сегодняшняя дата (помечается как приблизительная, требует проверки).</li>
++ * </ul>
++ */
++public final class DateLabelParser {
++
++    private static final String MONTH = "(январ\\S*|феврал\\S*|март\\S*|апрел\\S*|ма[йя]\\S*|июн\\S*|июл\\S*|август\\S*|"
++            + "сентябр\\S*|октябр\\S*|ноябр\\S*|декабр\\S*)";
++
++    private static final Pattern DAY_RANGE = Pattern.compile("(\\d{1,2})\\s*[-–—]\\s*(\\d{1,2})\\s+" + MONTH);
++    private static final Pattern DAY_MONTH = Pattern.compile("(\\d{1,2})\\s+" + MONTH + "(?:\\s+(\\d{4}))?");
++    private static final Pattern MONTH_YEAR = Pattern.compile(MONTH + "(?:\\s+(\\d{4}))?");
++
++    private DateLabelParser() {
++    }
++
++    /**
++     * Результат разбора.
++     *
++     * @param start       дата начала (день голосования)
++     * @param end         дата окончания или {@code null}
++     * @param approximate {@code true}, если дата подставлена/округлена и её стоит проверить вручную
++     */
++    public record DateRange(LocalDate start, LocalDate end, boolean approximate) {
++    }
++
++    /**
++     * Разбирает подпись даты.
++     *
++     * @param yearText год кампании со старого сайта (например, «2012»)
++     * @param label    подпись даты
++     * @param today    сегодняшняя дата (подставляется, если дату разобрать не удалось)
++     */
++    public static DateRange parse(String yearText, String label, LocalDate today) {
++        int year = parseYear(yearText, today.getYear());
++        String text = label == null ? "" : label.toLowerCase(Locale.ROOT).replace('\u00A0', ' ');
++
++        Matcher range = DAY_RANGE.matcher(text);
++        if (range.find()) {
++            int month = monthNumber(range.group(3));
++            LocalDate start = safeDate(year, month, Integer.parseInt(range.group(1)));
++            LocalDate end = safeDate(year, month, Integer.parseInt(range.group(2)));
++            if (start != null && end != null) {
++                return new DateRange(start, end.equals(start) ? null : end, false);
++            }
++        }
++
++        List<LocalDate> days = new ArrayList<>();
++        Matcher dm = DAY_MONTH.matcher(text);
++        while (dm.find()) {
++            int y = dm.group(3) != null ? Integer.parseInt(dm.group(3)) : year;
++            LocalDate d = safeDate(y, monthNumber(dm.group(2)), Integer.parseInt(dm.group(1)));
++            if (d != null) {
++                days.add(d);
++            }
++        }
++        if (!days.isEmpty()) {
++            LocalDate start = days.getFirst();
++            LocalDate end = days.getLast();
++            if (end.isBefore(start)) {
++                end = end.plusYears(1); // «с 20 декабря по 10 января»
++            }
++            return new DateRange(start, end.equals(start) ? null : end, false);
++        }
++
++        List<YearMonth> months = new ArrayList<>();
++        Matcher my = MONTH_YEAR.matcher(text);
++        while (my.find()) {
++            int y = my.group(2) != null ? Integer.parseInt(my.group(2)) : year;
++            months.add(YearMonth.of(y, monthNumber(my.group(1))));
++        }
++        if (!months.isEmpty()) {
++            LocalDate start = months.getFirst().atDay(1);
++            LocalDate end = months.getLast().atEndOfMonth();
++            if (end.isBefore(start)) {
++                end = end.plusYears(1);
++            }
++            return new DateRange(start, months.size() > 1 ? end : null, true);
++        }
++
++        return new DateRange(today, null, true);
++    }
++
++    /**
++     * Форматирует дату так, как её хранит Payload в этом проекте: полдень UTC.
++     */
++    public static String toCmsDate(LocalDate date) {
++        return date == null ? null : date + "T12:00:00.000Z";
++    }
++
++    static int monthNumber(String word) {
++        String w = word.toLowerCase(Locale.ROOT);
++        if (w.startsWith("январ")) return 1;
++        if (w.startsWith("феврал")) return 2;
++        if (w.startsWith("март")) return 3;
++        if (w.startsWith("апрел")) return 4;
++        if (w.startsWith("ма")) return 5;
++        if (w.startsWith("июн")) return 6;
++        if (w.startsWith("июл")) return 7;
++        if (w.startsWith("август")) return 8;
++        if (w.startsWith("сентябр")) return 9;
++        if (w.startsWith("октябр")) return 10;
++        if (w.startsWith("ноябр")) return 11;
++        return 12;
++    }
++
++    private static int parseYear(String yearText, int fallback) {
++        if (yearText != null) {
++            Matcher m = Pattern.compile("(\\d{4})").matcher(yearText);
++            if (m.find()) {
++                return Integer.parseInt(m.group(1));
++            }
++        }
++        return fallback;
++    }
++
++    private static LocalDate safeDate(int year, int month, int day) {
++        try {
++            return LocalDate.of(year, month, day);
++        } catch (java.time.DateTimeException e) {
++            return null;
++        }
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/PayloadClient.java b/src/main/java/com/vention/cmsparser/cms/PayloadClient.java
+new file mode 100644
+index 0000000..8755d14
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/PayloadClient.java
+@@ -0,0 +1,206 @@
++package com.vention.cmsparser.cms;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.net.URI;
++import java.net.URLEncoder;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++
++/**
++ * HTTP-клиент REST API Payload CMS ({@code /api/<collection>}).
++ * Авторизация — заголовок {@code Authorization: JWT <token>}; токен берётся из входа
++ * ({@code POST /api/users/login}) или из cookie {@code payload-token} браузера.
++ */
++public class PayloadClient implements CmsApi {
++
++    private static final int ERROR_BODY_LIMIT = 1500;
++
++    private final CmsConfig config;
++    private final HttpClient http;
++    private final ObjectMapper mapper = new ObjectMapper();
++    private String token;
++
++    /**
++     * Создаёт клиент без авторизации; перед изменениями нужно вызвать {@link #login} или {@link #useToken}.
++     */
++    public PayloadClient(CmsConfig config) {
++        this.config = config;
++        this.http = HttpClient.newBuilder()
++                .followRedirects(HttpClient.Redirect.NORMAL)
++                .connectTimeout(Duration.ofSeconds(20))
++                .build();
++    }
++
++    /**
++     * Входит по логину и паролю пользователя CMS и запоминает токен.
++     */
++    public void login(String email, char[] password) throws IOException {
++        ObjectNode body = mapper.createObjectNode();
++        body.put("email", email);
++        body.put("password", new String(password));
++        JsonNode res = send(HttpRequest.newBuilder(uri("/" + config.users() + "/login"))
++                .header("Content-Type", "application/json")
++                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body), StandardCharsets.UTF_8)));
++        JsonNode t = res.get("token");
++        if (t == null || t.asText().isBlank()) {
++            throw new IOException("CMS не вернула токен при входе");
++        }
++        this.token = t.asText();
++    }
++
++    /**
++     * Использует готовый токен (значение cookie {@code payload-token} из браузера).
++     */
++    public void useToken(String jwt) {
++        this.token = jwt == null ? null : jwt.trim();
++    }
++
++    /**
++     * Проверяет токен: возвращает email текущего пользователя или бросает исключение.
++     */
++    public String whoAmI() throws IOException {
++        JsonNode res = send(authorized(HttpRequest.newBuilder(uri("/" + config.users() + "/me"))).GET());
++        JsonNode user = res.get("user");
++        if (user == null || user.isNull()) {
++            throw new IOException("Токен не принят CMS (users/me вернул пустого пользователя)");
++        }
++        return user.path("email").asText("?");
++    }
++
++    @Override
++    public List<JsonNode> find(String collection, Map<String, String> where, int limit, int depth, boolean draft)
++            throws IOException {
++        StringBuilder q = new StringBuilder("?limit=").append(limit).append("&depth=").append(depth);
++        if (draft) {
++            q.append("&draft=true");
++        }
++        for (Map.Entry<String, String> e : where.entrySet()) {
++            q.append('&').append(enc(e.getKey())).append('=').append(enc(e.getValue()));
++        }
++        JsonNode res = send(authorized(HttpRequest.newBuilder(uri("/" + collection + q))).GET());
++        List<JsonNode> docs = new ArrayList<>();
++        res.path("docs").forEach(docs::add);
++        return docs;
++    }
++
++    @Override
++    public JsonNode findById(String collection, long id, int depth, boolean draft) throws IOException {
++        String q = "?depth=" + depth + (draft ? "&draft=true" : "");
++        try {
++            return send(authorized(HttpRequest.newBuilder(uri("/" + collection + "/" + id + q))).GET());
++        } catch (CmsHttpException e) {
++            if (e.status() == 404) {
++                return null;
++            }
++            throw e;
++        }
++    }
++
++    @Override
++    public JsonNode create(String collection, ObjectNode body) throws IOException {
++        JsonNode res = send(authorized(HttpRequest.newBuilder(uri("/" + collection + "?depth=0")))
++                .header("Content-Type", "application/json")
++                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body), StandardCharsets.UTF_8)));
++        return res.has("doc") ? res.get("doc") : res;
++    }
++
++    @Override
++    public JsonNode update(String collection, long id, ObjectNode body) throws IOException {
++        JsonNode res = send(authorized(HttpRequest.newBuilder(uri("/" + collection + "/" + id + "?depth=0")))
++                .header("Content-Type", "application/json")
++                .method("PATCH", HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body), StandardCharsets.UTF_8)));
++        return res.has("doc") ? res.get("doc") : res;
++    }
++
++    @Override
++    public JsonNode upload(String collection, Path file, String fileName, String mimeType, ObjectNode data)
++            throws IOException {
++        String boundary = "----cmsparser" + UUID.randomUUID().toString().replace("-", "");
++        ByteArrayOutputStream body = new ByteArrayOutputStream();
++        // Остальные поля Payload принимает JSON-строкой в части «_payload»
++        writePart(body, boundary, "Content-Disposition: form-data; name=\"_payload\"\r\n"
++                + "Content-Type: application/json; charset=UTF-8\r\n\r\n");
++        body.write(mapper.writeValueAsBytes(data));
++        body.write("\r\n".getBytes(StandardCharsets.UTF_8));
++        writePart(body, boundary, "Content-Disposition: form-data; name=\"file\"; filename=\""
++                + fileName.replace("\"", "") + "\"; filename*=UTF-8''" + enc(fileName).replace("+", "%20") + "\r\n"
++                + "Content-Type: " + (mimeType == null || mimeType.isBlank() ? "application/octet-stream" : mimeType)
++                + "\r\n\r\n");
++        body.write(Files.readAllBytes(file));
++        body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
++
++        JsonNode res = send(authorized(HttpRequest.newBuilder(uri("/" + collection + "?depth=0")))
++                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
++                .timeout(Duration.ofMinutes(5))
++                .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray())));
++        return res.has("doc") ? res.get("doc") : res;
++    }
++
++    private static void writePart(ByteArrayOutputStream out, String boundary, String headers) throws IOException {
++        out.write(("--" + boundary + "\r\n" + headers).getBytes(StandardCharsets.UTF_8));
++    }
++
++    private HttpRequest.Builder authorized(HttpRequest.Builder b) {
++        b.header("Accept", "application/json");
++        if (token != null && !token.isBlank()) {
++            b.header("Authorization", "JWT " + token);
++        }
++        return b.timeout(Duration.ofSeconds(60));
++    }
++
++    private JsonNode send(HttpRequest.Builder builder) throws IOException {
++        HttpResponse<String> res;
++        try {
++            res = http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            throw new IOException("Запрос к CMS прерван", e);
++        }
++        String body = res.body() == null ? "" : res.body();
++        if (res.statusCode() >= 400) {
++            String shortBody = body.length() > ERROR_BODY_LIMIT ? body.substring(0, ERROR_BODY_LIMIT) + "…" : body;
++            throw new CmsHttpException(res.statusCode(),
++                    res.request().method() + " " + res.uri().getPath() + " → HTTP " + res.statusCode() + ": " + shortBody);
++        }
++        return body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
++    }
++
++    private URI uri(String pathAndQuery) {
++        return URI.create(config.apiBase() + pathAndQuery);
++    }
++
++    private static String enc(String s) {
++        return URLEncoder.encode(s, StandardCharsets.UTF_8);
++    }
++
++    /**
++     * Ошибка HTTP от CMS с кодом ответа.
++     */
++    public static final class CmsHttpException extends IOException {
++        private static final long serialVersionUID = 1L;
++        private final int status;
++
++        CmsHttpException(int status, String message) {
++            super(message);
++            this.status = status;
++        }
++
++        public int status() {
++            return status;
++        }
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/Slugify.java b/src/main/java/com/vention/cmsparser/cms/Slugify.java
+new file mode 100644
+index 0000000..723efe0
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/Slugify.java
+@@ -0,0 +1,47 @@
++package com.vention.cmsparser.cms;
++
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * Транслитерация заголовка в слаг страницы по той же схеме, что и в существующих страницах CMS
++ * («Выборы депутатов Палаты представителей…» → «vybory-deputatov-palaty-predstavitelej-…»).
++ */
++public final class Slugify {
++
++    private static final Map<Character, String> TRANSLIT = Map.ofEntries(
++            Map.entry('а', "a"), Map.entry('б', "b"), Map.entry('в', "v"), Map.entry('г', "g"),
++            Map.entry('д', "d"), Map.entry('е', "e"), Map.entry('ё', "e"), Map.entry('ж', "zh"),
++            Map.entry('з', "z"), Map.entry('и', "i"), Map.entry('й', "j"), Map.entry('к', "k"),
++            Map.entry('л', "l"), Map.entry('м', "m"), Map.entry('н', "n"), Map.entry('о', "o"),
++            Map.entry('п', "p"), Map.entry('р', "r"), Map.entry('с', "s"), Map.entry('т', "t"),
++            Map.entry('у', "u"), Map.entry('ф', "f"), Map.entry('х', "kh"), Map.entry('ц', "ts"),
++            Map.entry('ч', "ch"), Map.entry('ш', "sh"), Map.entry('щ', "shch"), Map.entry('ъ', ""),
++            Map.entry('ы', "y"), Map.entry('ь', ""), Map.entry('э', "e"), Map.entry('ю', "yu"),
++            Map.entry('я', "ya"), Map.entry('і', "i"), Map.entry('ў', "u")
++    );
++
++    private Slugify() {
++    }
++
++    /**
++     * Возвращает слаг из латиницы, цифр и дефисов.
++     */
++    public static String slugify(String text) {
++        if (text == null) {
++            return "";
++        }
++        StringBuilder sb = new StringBuilder();
++        for (char c : text.toLowerCase(Locale.ROOT).toCharArray()) {
++            String t = TRANSLIT.get(c);
++            if (t != null) {
++                sb.append(t);
++            } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
++                sb.append(c);
++            } else {
++                sb.append('-');
++            }
++        }
++        return sb.toString().replaceAll("-{2,}", "-").replaceAll("^-|-$", "");
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/TabMapping.java b/src/main/java/com/vention/cmsparser/cms/TabMapping.java
+new file mode 100644
+index 0000000..e53de13
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/TabMapping.java
+@@ -0,0 +1,106 @@
++package com.vention.cmsparser.cms;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Optional;
++
++/**
++ * Соответствие вкладок старого сайта пунктам навигации новой страницы (якорь + подпись).
++ * На старом сайте одна и та же вкладка называется по-разному («Постановления. Пособия», «Постановления.Пособия»),
++ * в CMS используется фиксированный набор якорей.
++ *
++ * <p>Встроенные значения можно переопределить файлом {@code cms-tabs.txt} в папке проекта, строки вида:
++ * <pre>Голосование и итоги = results | Голосование и итоги</pre>
++ */
++public final class TabMapping {
++
++    /** Пункт навигации страницы. */
++    public record Tab(String anchor, String label) {
++    }
++
++    private final Map<String, Tab> byKey = new LinkedHashMap<>();
++
++    private TabMapping() {
++    }
++
++    /**
++     * Встроенное соответствие (по странице pp5 в CMS) с переопределениями из файла, если он есть.
++     */
++    public static TabMapping load(Path overrideFile) throws IOException {
++        TabMapping m = defaults();
++        if (overrideFile != null && Files.isRegularFile(overrideFile)) {
++            List<String> lines = Files.readAllLines(overrideFile, StandardCharsets.UTF_8);
++            for (String line : lines) {
++                String l = line.replace("\uFEFF", "").trim();
++                if (l.isEmpty() || l.startsWith("#")) {
++                    continue;
++                }
++                int eq = l.indexOf('=');
++                int bar = l.indexOf('|', Math.max(eq, 0));
++                if (eq <= 0 || bar <= eq) {
++                    throw new IOException("Неверная строка в " + overrideFile + ": " + line);
++                }
++                m.put(l.substring(0, eq).trim(), l.substring(eq + 1, bar).trim(), l.substring(bar + 1).trim());
++            }
++        }
++        return m;
++    }
++
++    /**
++     * Встроенное соответствие.
++     */
++    public static TabMapping defaults() {
++        TabMapping m = new TabMapping();
++        m.put("Общая информация", "general-info", "Общая информация");
++        m.put("Основное", "general-info", "Общая информация");
++        m.put("Постановления. Пособия", "resolutions", "Постановления");
++        m.put("Постановления", "resolutions", "Постановления");
++        m.put("Пособия", "resolutions", "Пособия");
++        m.put("Избирательные комиссии. Участки", "election-commissions", "Избирательные комиссии");
++        m.put("Избирательные комиссии и участки", "election-commissions", "Избирательные комиссии");
++        m.put("Избирательные комиссии", "election-commissions", "Избирательные комиссии");
++        m.put("Комиссии по референдуму. Участки", "election-commissions", "Комиссии по референдуму");
++        m.put("Избирательные фонды", "campaign-funds", "Избирательные фонды");
++        m.put("Наблюдение", "observation", "Наблюдение");
++        m.put("Выдвижение и регистрация кандидатов", "nomination-and-registration-of-candidates", "Выдвижение и регистрация кандидатов");
++        m.put("Выдвижение, регистрация кандидатов", "nomination-and-registration-of-candidates", "Выдвижение и регистрация кандидатов");
++        m.put("Выдвижение кандидатов", "nomination-and-registration-of-candidates", "Выдвижение кандидатов");
++        m.put("Предвыборная агитация", "election-campaigning", "Предвыборная агитация");
++        m.put("Обращения и избирательные споры", "appeals-and-election-disputes", "Обращения и избирательные споры");
++        m.put("Итоги", "results", "Итоги");
++        m.put("Итоги выборов", "results", "Итоги");
++        m.put("Голосование и итоги", "results", "Голосование и итоги");
++        m.put("Повторные выборы", "repeat-elections", "Повторные выборы");
++        m.put("Материалы", "materials", "Материалы");
++        return m;
++    }
++
++    /**
++     * Находит пункт навигации для вкладки старого сайта.
++     */
++    public Optional<Tab> find(String oldTabName) {
++        return Optional.ofNullable(byKey.get(key(oldTabName)));
++    }
++
++    /**
++     * Возвращает пункт навигации; для неизвестной вкладки якорь строится из названия.
++     */
++    public Tab resolve(String oldTabName) {
++        return find(oldTabName).orElseGet(() -> new Tab(Slugify.slugify(oldTabName), oldTabName));
++    }
++
++    private void put(String oldName, String anchor, String label) {
++        byKey.put(key(oldName), new Tab(anchor, label));
++    }
++
++    /** Ключ без учёта регистра, точек, запятых и лишних пробелов. */
++    static String key(String s) {
++        return s == null ? "" : s.toLowerCase(Locale.ROOT).replaceAll("[.,]", " ").replaceAll("\\s+", " ").trim();
++    }
++}
+diff --git a/src/main/java/com/vention/cmsparser/cms/TextNormalizer.java b/src/main/java/com/vention/cmsparser/cms/TextNormalizer.java
+new file mode 100644
+index 0000000..30051c9
+--- /dev/null
++++ b/src/main/java/com/vention/cmsparser/cms/TextNormalizer.java
+@@ -0,0 +1,138 @@
++package com.vention.cmsparser.cms;
++
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * Приводит названия со старого сайта к виду, в котором их заводят в CMS:
++ * «СООБЩЕНИЕ ЦЕНТРАЛЬНОЙ КОМИССИИ ОБ ИТОГАХ…» → «Сообщение Центральной комиссии об итогах…»,
++ * «СВЕДЕНИЯ о составе…» → «Сведения о составе…». Текст в обычном регистре не меняется.
++ */
++public final class TextNormalizer {
++
++    /** Аббревиатуры, которые остаются заглавными. */
++    private static final Set<String> ABBREVIATIONS = Set.of("ЦИК", "СМИ", "ОБСЕ", "БДИПЧ", "СНГ", "БРСМ", "РБ", "ВНС", "ПАСЕ", "ООН");
++
++    /** Имена собственные, которые после понижения регистра нужно вернуть с заглавной буквы. */
++    private static final List<Pattern> PROPER_NAMES = List.of(
++            Pattern.compile("(р)(еспублик[а-я]*\\s+)(б)(еларусь)"),
++            Pattern.compile("(ц)(ентральн[а-я]*\\s+комисси)"),
++            Pattern.compile("(п)(алат[а-я]*\\s+представителей)"),
++            Pattern.compile("(н)(ациональн[а-я]*\\s+собрани)"),
++            Pattern.compile("(с)(овет[а-я]*\\s+)(р)(еспублики)"),
++            Pattern.compile("(п)(резидент[а-я]*\\s+)(р)(еспублики)"),
++            Pattern.compile("(в)(ерховн[а-я]*\\s+)(с)(овет)"),
++            Pattern.compile("(в)(себелорусск[а-я]*\\s+народн)"),
++            Pattern.compile("(и)(збирательн[а-я]*\\s+кодекс)"),
++            Pattern.compile("(?<![а-я])(б)(еларус[ьи])(?![а-я])")
++    );
++
++    /** Слово из 4+ заглавных кириллических букв (латиницу не трогаем: «APPLICATION FORM»). */
++    private static final Pattern CAPS_WORD = Pattern.compile("(?<![А-ЯЁа-яёA-Za-z])[А-ЯЁ]{4,}(?![А-ЯЁа-яёA-Za-z])");
++
++    private TextNormalizer() {
++    }
++
++    private static int firstLetterIndex(String s) {
++        for (int i = 0; i < s.length(); i++) {
++            if (Character.isLetter(s.charAt(i))) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
++    /**
++     * Нормализует регистр названия: полностью заглавные строки переводит в обычный регистр предложения,
++     * заглавное первое слово («СВЕДЕНИЯ о …») — в «Сведения о …». Лишние пробелы схлопываются.
++     */
++    public static String normalizeCaps(String raw) {
++        if (raw == null) {
++            return "";
++        }
++        String text = raw.replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
++        if (text.isEmpty()) {
++            return text;
++        }
++
++        int letters = 0;
++        int upper = 0;
++        for (int i = 0; i < text.length(); i++) {
++            char c = text.charAt(i);
++            // Считаем только кириллицу: английский текст в названии («APPLICATION FORM») не трогаем
++            if (Character.UnicodeBlock.of(c) == Character.UnicodeBlock.CYRILLIC && Character.isLetter(c)) {
++                letters++;
++                if (Character.isUpperCase(c)) {
++                    upper++;
++                }
++            }
++        }
++
++        if (letters >= 12 && upper * 10 >= letters * 6) {
++            return sentenceCase(text);
++        }
++
++        // Отдельные слова КАПСОМ в обычном тексте: «ЗАЯВЛЕНИЕ на открытие …», «Календарный ПЛАН …»
++        Matcher word = CAPS_WORD.matcher(text);
++        StringBuilder sb = new StringBuilder();
++        while (word.find()) {
++            String w = word.group();
++            String replacement;
++            if (ABBREVIATIONS.contains(w)) {
++                replacement = w;
++            } else if (word.start() == firstLetterIndex(text)) {
++                replacement = w.charAt(0) + w.substring(1).toLowerCase(Locale.ROOT);
++            } else {
++                replacement = w.toLowerCase(Locale.ROOT);
++            }
++            word.appendReplacement(sb, Matcher.quoteReplacement(replacement));
++        }
++        word.appendTail(sb);
++        return sb.toString();
++    }
++
++    private static String sentenceCase(String text) {
++        StringBuilder sb = new StringBuilder();
++        for (String token : text.split(" ")) {
++            String bare = token.replaceAll("[^А-ЯЁA-Z]", "");
++            if (!sb.isEmpty()) {
++                sb.append(' ');
++            }
++            boolean cyrillic = token.chars().anyMatch(ch -> Character.UnicodeBlock.of(ch) == Character.UnicodeBlock.CYRILLIC);
++            sb.append(ABBREVIATIONS.contains(bare) || !cyrillic ? token : token.toLowerCase(Locale.ROOT));
++        }
++        String result = sb.toString();
++        for (Pattern p : PROPER_NAMES) {
++            result = capitalizeGroups(p, result);
++        }
++        return capitalizeFirstLetter(result);
++    }
++
++    /** Делает заглавными однобуквенные группы шаблона (первые буквы слов). */
++    private static String capitalizeGroups(Pattern pattern, String input) {
++        Matcher m = pattern.matcher(input);
++        StringBuilder sb = new StringBuilder();
++        while (m.find()) {
++            StringBuilder rep = new StringBuilder();
++            for (int g = 1; g <= m.groupCount(); g++) {
++                String part = m.group(g);
++                rep.append(part.length() == 1 ? part.toUpperCase(Locale.ROOT) : part);
++            }
++            m.appendReplacement(sb, Matcher.quoteReplacement(rep.toString()));
++        }
++        m.appendTail(sb);
++        return sb.toString();
++    }
++
++    private static String capitalizeFirstLetter(String s) {
++        for (int i = 0; i < s.length(); i++) {
++            if (Character.isLetter(s.charAt(i))) {
++                return s.substring(0, i) + Character.toUpperCase(s.charAt(i)) + s.substring(i + 1);
++            }
++        }
++        return s;
++    }
++}
+diff --git a/src/test/java/com/vention/cmsparser/NestedItemsAndSyncTest.java b/src/test/java/com/vention/cmsparser/NestedItemsAndSyncTest.java
+new file mode 100644
+index 0000000..1c6257f
+--- /dev/null
++++ b/src/test/java/com/vention/cmsparser/NestedItemsAndSyncTest.java
+@@ -0,0 +1,77 @@
++package com.vention.cmsparser;
++
++import org.jsoup.Jsoup;
++import org.jsoup.nodes.Document;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.nio.file.Path;
++import java.time.Instant;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class NestedItemsAndSyncTest {
++
++    private static final String E = "https://www.rec.gov.by/ru/election-schedule-ru/view/pp5-sozyva-ru";
++
++    @TempDir
++    Path tmp;
++
++    @Test
++    void nestedItemsGiveTopLevelGroupAndInnerTitle() {
++        String html = """
++                <div class="tab-content">
++                  <div class="event_item_box"><div class="with_hidden_text">Сообщения</div>
++                    <a href="/uploads/soob1.pdf">Сообщение 1</a>
++                    <a href="/uploads/soob2.pdf">Сообщение 2</a>
++                  </div>
++                  <div class="event_item_box"><div class="with_hidden_text">Презентация</div>
++                    <div class="event_item_box"><div class="with_hidden_text">Презентация "Выборы депутатов"</div>
++                      <a href="/uploads/pres.ppt">Презентация</a>
++                    </div>
++                  </div>
++                </div>""";
++        Document fragment = Jsoup.parse(html, "https://www.rec.gov.by/");
++        RecGovScraper scraper = new RecGovScraper(Set.of("pdf", "ppt"));
++        Map<String, RecGovScraper.DiscoveredDocument> found = new LinkedHashMap<>();
++        RecGovScraper.ElectionInfo election = new RecGovScraper.ElectionInfo("2012", "23 сентября", "ПП-5", E);
++
++        scraper.collectFromAjaxFragment(fragment, election, "Общая информация", found, new HashSet<>());
++
++        List<RecGovScraper.DiscoveredDocument> docs = List.copyOf(found.values());
++        assertEquals(3, docs.size(), "вложенный пункт не создаёт дубль");
++        assertEquals("Сообщения", docs.get(0).itemTitle());
++        assertEquals("", docs.get(0).subItemTitle());
++        assertEquals("Презентация", docs.get(2).itemTitle());
++        assertEquals("Презентация \"Выборы депутатов\"", docs.get(2).subItemTitle());
++    }
++
++    @Test
++    void syncRebuildsPlacementsKeepingCmsStatus() throws Exception {
++        RegistryStore store = new RegistryStore(tmp.resolve("registry.json"));
++        String url = "https://x/a.pdf";
++        Placement outer = Placement.of(url, "2012", "", "ПП-5", E, "Общая информация", "Презентация", "Презентация");
++        Placement innerDuplicate = Placement.of(url, "2012", "", "ПП-5", E, "Общая информация", "Презентация \"Выборы\"", "Презентация");
++        store.registerNew(DocumentRecord.newDownloaded(outer, "sha", 1, "", "a.pdf", "downloads/a.pdf", Instant.now()));
++        store.addPlacementByUrl(url, innerDuplicate); // лишнее место от вложенного пункта (старая версия парсера)
++        store.updatePlacementCmsStatus(outer.id(), CmsStatus.UPLOADED, "pages/1#general-info");
++
++        Placement fresh = new Placement(null, url, "2012", "", "ПП-5", E, "Общая информация", "Презентация",
++                "Презентация \"Выборы\"", "Презентация", 7, CmsStatus.PENDING, null);
++        int changed = store.syncElectionPlacements(E, List.of(fresh));
++
++        assertEquals(1, changed);
++        List<Placement> placements = store.getAllDocuments().getFirst().placements();
++        assertEquals(1, placements.size(), "лишнее PENDING-место убрано");
++        Placement p = placements.getFirst();
++        assertEquals(outer.id(), p.id());
++        assertEquals(CmsStatus.UPLOADED, p.cmsStatus(), "статус CMS сохранён");
++        assertEquals("Презентация \"Выборы\"", p.subItemTitle(), "данные обновлены со страницы");
++        assertEquals(7, p.order());
++    }
++}
+diff --git a/src/test/java/com/vention/cmsparser/cms/CmsHelpersTest.java b/src/test/java/com/vention/cmsparser/cms/CmsHelpersTest.java
+new file mode 100644
+index 0000000..cf8ae52
+--- /dev/null
++++ b/src/test/java/com/vention/cmsparser/cms/CmsHelpersTest.java
+@@ -0,0 +1,85 @@
++package com.vention.cmsparser.cms;
++
++import org.junit.jupiter.api.Test;
++
++import java.time.LocalDate;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class CmsHelpersTest {
++
++    private static final LocalDate TODAY = LocalDate.of(2026, 12, 18);
++
++    @Test
++    void singleDate() {
++        DateLabelParser.DateRange r = DateLabelParser.parse("2012", "23 сентября", TODAY);
++        assertEquals(LocalDate.of(2012, 9, 23), r.start());
++        assertNull(r.end());
++        assertFalse(r.approximate());
++        assertEquals("2012-09-23T12:00:00.000Z", DateLabelParser.toCmsDate(r.start()), "формат как в CMS");
++    }
++
++    @Test
++    void periodAndRounds() {
++        DateLabelParser.DateRange period = DateLabelParser.parse("2012", "с 30 июня по 30 сентября", TODAY);
++        assertEquals(LocalDate.of(2012, 6, 30), period.start());
++        assertEquals(LocalDate.of(2012, 9, 30), period.end());
++
++        DateLabelParser.DateRange rounds = DateLabelParser.parse("2000", "первый тур 15 октября второй тур 29 октября", TODAY);
++        assertEquals(LocalDate.of(2000, 10, 15), rounds.start());
++        assertEquals(LocalDate.of(2000, 10, 29), rounds.end());
++
++        DateLabelParser.DateRange range = DateLabelParser.parse("2024", "1-10 апреля", TODAY);
++        assertEquals(LocalDate.of(2024, 4, 1), range.start());
++        assertEquals(LocalDate.of(2024, 4, 10), range.end());
++
++        DateLabelParser.DateRange notLater = DateLabelParser.parse("2030", "не позднее 20 января", TODAY);
++        assertEquals(LocalDate.of(2030, 1, 20), notLater.start());
++        assertNull(notLater.end());
++    }
++
++    @Test
++    void monthsOnlyAndUnparsable() {
++        DateLabelParser.DateRange months = DateLabelParser.parse("1996", "С декабря 1996 г. по январь 1997 г.", TODAY);
++        assertEquals(LocalDate.of(1996, 12, 1), months.start());
++        assertEquals(LocalDate.of(1997, 1, 31), months.end());
++        assertTrue(months.approximate());
++
++        DateLabelParser.DateRange none = DateLabelParser.parse("1995", "", TODAY);
++        assertEquals(TODAY, none.start(), "если даты нет — сегодняшняя");
++        assertTrue(none.approximate());
++    }
++
++    @Test
++    void slugMatchesExistingCmsPage() {
++        assertEquals("vybory-deputatov-palaty-predstavitelej-natsionalnogo-sobraniya-respubliki-belarus-pyatogo-sozyva",
++                Slugify.slugify("Выборы депутатов Палаты представителей Национального собрания Республики Беларусь пятого созыва"));
++    }
++
++    @Test
++    void capsNormalization() {
++        assertEquals("Сообщение Центральной комиссии об итогах выборов депутатов Палаты представителей "
++                        + "Национального собрания Республики Беларусь пятого созыва",
++                TextNormalizer.normalizeCaps("СООБЩЕНИЕ ЦЕНТРАЛЬНОЙ КОМИССИИ ОБ ИТОГАХ ВЫБОРОВ ДЕПУТАТОВ ПАЛАТЫ "
++                        + "ПРЕДСТАВИТЕЛЕЙ НАЦИОНАЛЬНОГО СОБРАНИЯ РЕСПУБЛИКИ БЕЛАРУСЬ ПЯТОГО СОЗЫВА"));
++        assertEquals("Сведения о составе участковых избирательных комиссий",
++                TextNormalizer.normalizeCaps("СВЕДЕНИЯ о составе участковых избирательных комиссий"));
++        assertEquals("Календарный план организационных мероприятий",
++                TextNormalizer.normalizeCaps("Календарный ПЛАН организационных мероприятий"));
++        assertEquals("Заявление ОБСЕ/БДИПЧ", TextNormalizer.normalizeCaps("Заявление ОБСЕ/БДИПЧ"));
++        assertEquals("Анкета APPLICATION FORM", TextNormalizer.normalizeCaps("Анкета APPLICATION FORM"));
++        assertEquals("Сообщения", TextNormalizer.normalizeCaps("  Сообщения "));
++    }
++
++    @Test
++    void tabMappingNormalizesOldNames() {
++        TabMapping m = TabMapping.defaults();
++        assertEquals(new TabMapping.Tab("resolutions", "Постановления"), m.resolve("Постановления.Пособия"));
++        assertEquals(new TabMapping.Tab("election-commissions", "Избирательные комиссии"), m.resolve("Избирательные комиссии. Участки"));
++        assertEquals("nomination-and-registration-of-candidates", m.resolve("Выдвижение, регистрация кандидатов").anchor());
++        assertEquals(new TabMapping.Tab("novyj-razdel", "Новый раздел"), m.resolve("Новый раздел"), "неизвестная вкладка");
++    }
++}
+diff --git a/src/test/java/com/vention/cmsparser/cms/CmsUploaderTest.java b/src/test/java/com/vention/cmsparser/cms/CmsUploaderTest.java
+new file mode 100644
+index 0000000..2e05258
+--- /dev/null
++++ b/src/test/java/com/vention/cmsparser/cms/CmsUploaderTest.java
+@@ -0,0 +1,242 @@
++package com.vention.cmsparser.cms;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++import com.vention.cmsparser.CmsStatus;
++import com.vention.cmsparser.DocumentRecord;
++import com.vention.cmsparser.FileDownloader;
++import com.vention.cmsparser.Placement;
++import com.vention.cmsparser.RegistryStore;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.PrintStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class CmsUploaderTest {
++
++    private static final String E = "https://www.rec.gov.by/ru/election-schedule-ru/view/pp5-sozyva-ru";
++    private static final String TITLE = "Выборы депутатов Палаты представителей Национального собрания Республики Беларусь пятого созыва";
++
++    @TempDir
++    Path project;
++
++    private RegistryStore registry;
++    private FileDownloader files;
++    private FakeCms cms;
++    private CmsConfig config;
++
++    @BeforeEach
++    void setUp() throws Exception {
++        registry = new RegistryStore(project.resolve("registry.json"));
++        files = new FileDownloader(project.resolve("downloads"), registry);
++        cms = new FakeCms();
++        config = CmsConfig.load(null);
++
++        cms.insert("event-types", "{\"name\":\"Выборы депутатов Палаты представителей Национального собрания Республики Беларусь\"}");
++        cms.insert("event-types", "{\"name\":\"Выборы Президента Республики Беларусь\"}");
++
++        int order = 0;
++        addDoc("soob1.pdf", "Общая информация", "Сообщения", "", "Сообщение о выдвижении", order++);
++        addDoc("soob2.pdf", "Общая информация", "Сообщения", "", "СООБЩЕНИЕ ЦЕНТРАЛЬНОЙ КОМИССИИ ОБ ИТОГАХ ВЫБОРОВ", order++);
++        addDoc("pres.ppt", "Общая информация", "Презентация", "Презентация \"Выборы депутатов\"", "Презентация", order++);
++        addDoc("post9.pdf", "Постановления. Пособия", "Постановления Центральной комиссии", "", "Постановление № 9", order++);
++        addDoc("oik1.pdf", "Избирательные комиссии. Участки", "Сведения об окружных комиссиях", "", "СВЕДЕНИЯ о составе", order++);
++        // Тот же файл ещё и во вкладке «Итоги»
++        registry.addPlacementByUrl("https://x/soob2.pdf", place("https://x/soob2.pdf", "Итоги", "Итоги выборов", "", "Итоги", order));
++        registry.save();
++    }
++
++    @Test
++    void createsMediaPageAndCampaignAndMarksRegistry() throws Exception {
++        CmsUploader.Result r = uploader(cms).upload(E, false);
++
++        assertEquals(CmsUploader.Outcome.CREATED, r.outcome(), r.message());
++        assertEquals(5, cms.all("media").size(), "файл, опубликованный в двух местах, загружается один раз");
++        assertTrue(cms.all("media").stream().allMatch(m -> m.path("folder").asLong() == 16));
++
++        JsonNode page = cms.all("pages").getFirst();
++        assertEquals("published", page.path("_status").asText());
++        assertEquals(TITLE + "", page.path("title").asText());
++        assertEquals(List.of("general-info", "resolutions", "election-commissions", "results"), anchors(page.path("anchorNav")));
++        assertEquals("Постановления", page.path("anchorNav").get(1).path("label").asText());
++
++        JsonNode general = page.path("layout").get(0);
++        assertEquals("documentList", general.path("blockType").asText());
++        assertEquals("groups", general.path("layout").asText());
++        assertEquals("Общая информация", general.path("subtitle").asText());
++        assertEquals("Сообщения", general.path("groups").get(0).path("title").asText());
++        assertEquals("Сообщение Центральной комиссии об итогах выборов",
++                general.path("groups").get(0).path("documents").get(1).path("name").asText(), "CAPS приведён к обычному регистру");
++        assertEquals("Презентация \"Выборы депутатов\"",
++                general.path("groups").get(1).path("documents").get(0).path("name").asText(), "полное имя из вложенного пункта");
++
++        JsonNode campaign = cms.all("election-campaigns").getFirst();
++        assertEquals("2012-09-23T12:00:00.000Z", campaign.path("date").asText());
++        assertEquals("23 сентября", campaign.path("dateLabel").asText());
++        assertEquals(page.path("id").asLong(), campaign.path("page").asLong());
++        assertEquals(1, campaign.path("type").asLong(), "тип подобран по началу названия");
++
++        assertEquals(0, registry.getPlacements(E, CmsStatus.PENDING).size());
++        assertTrue(registry.getAllDocuments().stream().allMatch(d -> d.cmsMediaId() != null));
++
++        // Повторный запуск ничего не дублирует
++        CmsUploader.Result again = uploader(cms).upload(E, false);
++        assertEquals(CmsUploader.Outcome.SKIPPED, again.outcome());
++        assertEquals(1, cms.all("pages").size());
++        assertEquals(5, cms.all("media").size());
++    }
++
++    @Test
++    void existingPageGetsOnlyMissingBlocksAndExistingMediaIsReused() throws Exception {
++        long mediaId = cms.insert("media", "{\"filename\":\"soob1.pdf\",\"filesize\":9,\"folder\":16}");
++        long pageId = cms.insert("pages", """
++                {"title":"%s","anchorNav":[{"anchor":"general-info","label":"Общая информация"}],
++                 "layout":[{"blockType":"documentList","anchor":"general-info","groups":[{"title":"Вручную","documents":[]}]}],
++                 "_status":"published"}""".formatted(TITLE));
++        cms.insert("election-campaigns", """
++                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
++
++        CmsUploader.Result r = uploader(cms).upload(E, false);
++
++        assertEquals(CmsUploader.Outcome.UPDATED, r.outcome(), r.message());
++        JsonNode page = cms.byId("pages", pageId);
++        assertEquals(List.of("general-info", "resolutions", "election-commissions", "results"), anchors(page.path("layout")));
++        assertEquals("Вручную", page.path("layout").get(0).path("groups").get(0).path("title").asText(),
++                "блок, заполненный вручную, не трогается");
++        assertEquals(1, cms.all("election-campaigns").size(), "дубль кампании не создан");
++        assertEquals(1, cms.all("pages").size());
++        // soob1 только в «Общей информации», которая уже есть → его не грузим; soob2 нужен для «Итогов»
++        assertTrue(cms.all("media").stream().noneMatch(m -> m.path("id").asLong() != mediaId
++                && m.path("filename").asText().equals("soob1.pdf")));
++    }
++
++    @Test
++    void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
++        CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
++                project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
++
++        CmsUploader.Result r = offline.upload(E, true);
++
++        assertEquals(CmsUploader.Outcome.DRY_RUN, r.outcome(), r.message());
++        try (var list = Files.list(project.resolve("dry"))) {
++            Path plan = list.findFirst().orElseThrow();
++            JsonNode json = new ObjectMapper().readTree(plan.toFile());
++            assertEquals(5, json.path("mediaToUpload").size());
++            assertEquals(4, json.path("page").path("layout").size());
++        }
++        assertEquals(6, registry.getPlacements(E, CmsStatus.PENDING).size(), "реестр не изменён");
++    }
++
++    // ------------------------------------------------------------------
++
++    private CmsUploader uploader(CmsApi api) {
++        return new CmsUploader(config, api, registry, files, TabMapping.defaults(), project.resolve("dry"),
++                new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
++    }
++
++    private void addDoc(String name, String tab, String item, String sub, String link, int order) throws IOException {
++        String url = "https://x/" + name;
++        byte[] content = (name + "!!").getBytes(StandardCharsets.UTF_8);
++        Path file = Files.createDirectories(project.resolve("downloads/c")).resolve(name);
++        Files.write(file, content);
++        registry.registerNew(DocumentRecord.newDownloaded(place(url, tab, item, sub, link, order),
++                "sha-" + name, content.length, "application/pdf", name, "downloads/c/" + name, Instant.now()));
++    }
++
++    private static Placement place(String url, String tab, String item, String sub, String link, int order) {
++        return new Placement(null, url, "2012", "23 сентября", TITLE, E, tab, item, sub, link, order, CmsStatus.PENDING, null);
++    }
++
++    private static List<String> anchors(JsonNode arr) {
++        List<String> l = new ArrayList<>();
++        arr.forEach(n -> l.add(n.path("anchor").asText()));
++        return l;
++    }
++
++    /** Простая in-memory CMS с семантикой where[поле][equals|greater_than_equal|less_than]. */
++    static final class FakeCms implements CmsApi {
++        private final ObjectMapper mapper = new ObjectMapper();
++        private final Map<String, Map<Long, ObjectNode>> data = new LinkedHashMap<>();
++        private long seq = 0;
++
++        long insert(String collection, String json) throws IOException {
++            ObjectNode n = (ObjectNode) mapper.readTree(json);
++            n.put("id", ++seq);
++            data.computeIfAbsent(collection, k -> new LinkedHashMap<>()).put(seq, n);
++            return seq;
++        }
++
++        List<JsonNode> all(String collection) {
++            return new ArrayList<>(data.getOrDefault(collection, Map.of()).values());
++        }
++
++        JsonNode byId(String collection, long id) {
++            return data.get(collection).get(id);
++        }
++
++        @Override
++        public List<JsonNode> find(String collection, Map<String, String> where, int limit, int depth, boolean draft) {
++            List<JsonNode> res = new ArrayList<>();
++            for (JsonNode n : all(collection)) {
++                boolean ok = true;
++                for (Map.Entry<String, String> e : where.entrySet()) {
++                    String[] parts = e.getKey().replace("where[", "").replace("]", "").split("\\[");
++                    String v = n.path(parts[0]).asText();
++                    ok &= switch (parts[1]) {
++                        case "equals" -> v.equals(e.getValue());
++                        case "greater_than_equal" -> v.compareTo(e.getValue()) >= 0;
++                        case "less_than" -> v.compareTo(e.getValue()) < 0;
++                        default -> throw new IllegalArgumentException(parts[1]);
++                    };
++                }
++                if (ok) {
++                    res.add(n.deepCopy());
++                }
++            }
++            return res.subList(0, Math.min(limit, res.size()));
++        }
++
++        @Override
++        public JsonNode findById(String collection, long id, int depth, boolean draft) {
++            ObjectNode n = data.getOrDefault(collection, Map.of()).get(id);
++            return n == null ? null : n.deepCopy();
++        }
++
++        @Override
++        public JsonNode create(String collection, ObjectNode body) throws IOException {
++            long id = insert(collection, mapper.writeValueAsString(body));
++            return byId(collection, id);
++        }
++
++        @Override
++        public JsonNode update(String collection, long id, ObjectNode body) {
++            ObjectNode n = data.get(collection).get(id);
++            n.setAll(body);
++            return n;
++        }
++
++        @Override
++        public JsonNode upload(String collection, Path file, String fileName, String mimeType, ObjectNode d) throws IOException {
++            ObjectNode n = d.deepCopy();
++            n.put("filename", fileName);
++            n.put("filesize", Files.size(file));
++            return create(collection, n);
++        }
++    }
++}
+-- 
+2.43.0
+
