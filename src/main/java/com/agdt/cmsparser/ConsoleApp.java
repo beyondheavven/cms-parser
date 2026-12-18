@@ -77,6 +77,22 @@ public class ConsoleApp {
     }
 
     /**
+     * Обновляет реестр: по желанию пересканирует старый сайт (докачивает новые документы, пересобирает места
+     * публикации), затем сверяет статусы с тем, что фактически есть в CMS.
+     */
+    private void syncWithCms() throws IOException {
+        if (cmsMenu == null) {
+            out.println("Работа с CMS не настроена.");
+            return;
+        }
+        String answer = readLine("Сначала пересканировать старый сайт и докачать новые документы? (y/N): ");
+        if (answer != null && answer.trim().equalsIgnoreCase("y")) {
+            downloadAll(-1);
+        }
+        cmsMenu.sync(in, out);
+    }
+
+    /**
      * Подключает пункт меню переноса в CMS.
      */
     public void setCmsMenu(com.agdt.cmsparser.cms.CmsMenu cmsMenu) {
@@ -104,6 +120,7 @@ public class ConsoleApp {
                     case "7" -> importCmsStatusesInteractive();
                     case "8" -> verifyFiles(true);
                     case "9" -> purgeAllInteractive();
+                    case "11" -> syncWithCms();
                     case "10" -> {
                         if (cmsMenu == null) {
                             out.println("Перенос в CMS не настроен.");
@@ -115,7 +132,7 @@ public class ConsoleApp {
                         out.println("Выход.");
                         return;
                     }
-                    default -> out.println("Неизвестная команда. Введите число от 0 до 10.");
+                    default -> out.println("Неизвестная команда. Введите число от 0 до 11.");
                 }
             } catch (Exception e) {
                 System.err.printf("[ERROR] Ошибка выполнения команды: %s%n", e.getMessage());
@@ -152,6 +169,7 @@ public class ConsoleApp {
         out.println("8. Проверить целостность скачанных файлов (и восстановить битые)");
         out.println("9. Удалить ВСЕ скачанные документы и очистить реестр");
         out.println("10. Перенести кампании в CMS (новый сайт)");
+        out.println("11. Обновить реестр: пересканировать старый сайт и сверить с CMS");
         out.println("0. Выход");
     }
 

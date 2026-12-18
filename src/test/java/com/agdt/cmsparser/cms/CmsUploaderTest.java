@@ -153,6 +153,42 @@ class CmsUploaderTest {
     }
 
     @Test
+    void syncFindsManuallyUploadedDocumentsAndRecalculatesStatuses() throws Exception {
+        // Вручную загруженные файлы: soob1 под своим именем, soob2 — дубль с суффиксом «-1», чужой файл того же имени другого размера
+        long soob1 = cms.insert("media", "{\"filename\":\"soob1.pdf\",\"filesize\":11}");
+        long soob2 = cms.insert("media", "{\"filename\":\"soob2-1.pdf\",\"filesize\":11}");
+        cms.insert("media", "{\"filename\":\"post9.pdf\",\"filesize\":999}");
+        long pageId = cms.insert("pages", """
+                {"title":"%s","layout":[
+                  {"blockType":"documentList","anchor":"general-info","groups":[{"title":"Сообщения","documents":[
+                     {"name":"Сообщение о выдвижении","file":%d},
+                     {"name":"«Сообщение Центральной комиссии об итогах выборов»","file":null}]}]},
+                  {"blockType":"documentList","anchor":"results","groups":[{"title":"Итоги","documents":[
+                     {"name":"Итоги","file":%d}]}]}]}""".formatted(TITLE, soob1, soob2));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
+        // В реестре ошибочно отмечен как заведённый документ, которого на странице нет
+        String oikPlacement = registry.findByUrl("https://x/oik1.pdf").orElseThrow().placements().getFirst().id();
+        registry.updatePlacementCmsStatus(oikPlacement, CmsStatus.UPLOADED, "pages/999#election-commissions");
+
+        CmsUploader u = uploader(cms);
+        CmsUploader.MediaSyncResult media = u.syncMedia();
+        assertEquals(2, media.matched(), "soob1 и soob2-1 найдены по имени и размеру");
+        assertEquals(soob2, registry.findByUrl("https://x/soob2.pdf").orElseThrow().cmsMediaId());
+        assertEquals(null, registry.findByUrl("https://x/post9.pdf").orElseThrow().cmsMediaId(), "другой размер — не тот файл");
+
+        CmsUploader.SyncResult r = u.syncElection(E);
+
+        assertEquals(pageId, r.pageId());
+        assertEquals(3, r.inCms(), "soob1 (по ID), soob2 в «Общей информации» (по названию) и в «Итогах» (по ID)");
+        assertEquals(3, r.pending(), "презентация, постановление и oik1 ещё не заведены");
+        assertEquals(CmsStatus.PENDING, registry.findByPlacementId(oikPlacement).orElseThrow().placements().stream()
+                .filter(p -> p.id().equals(oikPlacement)).findFirst().orElseThrow().cmsStatus(), "ложный UPLOADED снят");
+        assertEquals("pages/" + pageId + "#general-info", registry.findByUrl("https://x/soob1.pdf").orElseThrow()
+                .placements().getFirst().cmsId());
+    }
+
+    @Test
     void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
         CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
                 project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
@@ -236,6 +272,11 @@ class CmsUploaderTest {
                 }
             }
             return res.subList(0, Math.min(limit, res.size()));
+        }
+
+        @Override
+        public List<JsonNode> findAll(String collection, Map<String, String> where, int depth) {
+            return find(collection, where, Integer.MAX_VALUE, depth, false);
         }
 
         @Override

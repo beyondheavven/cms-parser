@@ -101,6 +101,44 @@ public class CmsMenu {
         run(urls, mode, in, out, false);
     }
 
+    /**
+     * Сверка реестра с CMS: находит уже загруженные медиафайлы и пересчитывает статусы по страницам кампаний.
+     * В CMS ничего не меняется.
+     */
+    public void sync(BufferedReader in, PrintStream out) throws IOException {
+        CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));
+        TabMapping tabs = TabMapping.load(projectDir.resolve("cms-tabs.txt"));
+        out.println("CMS: " + config.baseUrl() + " (только чтение)");
+        PayloadClient client = new PayloadClient(config);
+        out.println("Вход выполнен: " + CmsCredentials.authenticate(client, in, out));
+
+        CmsUploader uploader = new CmsUploader(config, client, registry, files, tabs,
+                projectDir.resolve("cms-export").resolve("dry-run"), out, LocalDate.now());
+
+        out.println("\nСверяю медиафайлы...");
+        CmsUploader.MediaSyncResult media = uploader.syncMedia();
+        out.printf("Медиафайлов в CMS: %d | найдено для реестра: %d новых + %d уже известных | "
+                        + "не найдено в CMS: %d | удалённых из CMS: %d%n",
+                media.totalInCms(), media.matched(), media.alreadyKnown(), media.notFound(), media.cleared());
+
+        out.println("\nСверяю страницы кампаний...");
+        int totalIn = 0;
+        int totalPending = 0;
+        int totalChanged = 0;
+        for (RegistryStore.ElectionSummary s : registry.getElectionSummaries()) {
+            CmsUploader.SyncResult r = uploader.syncElection(s.electionUrl());
+            totalIn += r.inCms();
+            totalPending += r.pending();
+            totalChanged += r.changed();
+            out.printf("  [%s] %s — в CMS: %d, не хватает: %d%s%s%n",
+                    s.electionYear(), r.title(), r.inCms(), r.pending(),
+                    r.changed() > 0 ? " (обновлено статусов: " + r.changed() + ")" : "",
+                    r.note().isEmpty() ? "" : " — " + r.note());
+        }
+        out.printf("%n=== Сверка с CMS === в CMS: %d мест, не хватает: %d, статусов обновлено: %d%n",
+                totalIn, totalPending, totalChanged);
+    }
+
     private void run(List<String> electionUrls, Mode mode, BufferedReader in, PrintStream out, boolean confirm)
             throws IOException {
         CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));

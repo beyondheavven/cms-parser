@@ -98,6 +98,23 @@ public class PayloadClient implements CmsApi {
     }
 
     @Override
+    public List<JsonNode> findAll(String collection, Map<String, String> where, int depth) throws IOException {
+        List<JsonNode> all = new ArrayList<>();
+        for (int page = 1; page <= 1000; page++) {
+            StringBuilder q = new StringBuilder("?limit=200&page=").append(page).append("&depth=").append(depth);
+            for (Map.Entry<String, String> e : where.entrySet()) {
+                q.append('&').append(enc(e.getKey())).append('=').append(enc(e.getValue()));
+            }
+            JsonNode res = send(authorized(HttpRequest.newBuilder(uri("/" + collection + q))).GET());
+            res.path("docs").forEach(all::add);
+            if (!res.path("hasNextPage").asBoolean(false)) {
+                break;
+            }
+        }
+        return all;
+    }
+
+    @Override
     public JsonNode findById(String collection, long id, int depth, boolean draft) throws IOException {
         String q = "?depth=" + depth + (draft ? "&draft=true" : "");
         try {

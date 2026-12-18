@@ -235,7 +235,7 @@ public class RegistryStore {
      */
     public void setCmsMediaId(String sha256, Long mediaId) {
         Integer idx = indexBySha256.get(sha256);
-        if (idx != null) {
+        if (idx != null && !java.util.Objects.equals(documents.get(idx).cmsMediaId(), mediaId)) {
             documents.set(idx, documents.get(idx).withCmsMediaId(mediaId));
             dirty = true;
         }

@@ -25,7 +25,9 @@ import java.util.logging.Logger;
  *     <li>{@code --export} — выгрузить ожидающие загрузки в CMS документы в CSV ({@code cms-export/});</li>
  *     <li>{@code --verify} — проверить целостность скачанных файлов (код выхода 1, если есть проблемы);</li>
  *     <li>{@code --cms-upload [--dry-run | --offline] [--election=часть-адреса]} — перенести кампании в CMS
- *     ({@code --dry-run} — план с проверкой CMS без изменений, {@code --offline} — план без обращения к CMS).</li>
+ *     ({@code --dry-run} — план с проверкой CMS без изменений, {@code --offline} — план без обращения к CMS);</li>
+ *     <li>{@code --cms-sync [--rescan]} — сверить реестр с CMS и обновить статусы
+ *     ({@code --rescan} — сначала пересканировать старый сайт и докачать новые документы).</li>
  * </ul>
  */
 public class Downloader {
@@ -66,6 +68,13 @@ public class Downloader {
         CmsMenu cmsMenu = new CmsMenu(registry, fileDownloader, Paths.get("").toAbsolutePath());
         app.setCmsMenu(cmsMenu);
 
+        if (hasFlag(args, "--cms-sync")) {
+            if (hasFlag(args, "--rescan")) {
+                app.downloadAll(-1);
+            }
+            cmsMenu.sync(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), System.out);
+            return;
+        }
         if (hasFlag(args, "--cms-upload")) {
             CmsMenu.Mode mode = hasFlag(args, "--offline") ? CmsMenu.Mode.OFFLINE_DRY_RUN
                     : hasFlag(args, "--dry-run") ? CmsMenu.Mode.DRY_RUN

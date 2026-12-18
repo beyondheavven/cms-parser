@@ -23,6 +23,11 @@ public interface CmsApi {
     List<JsonNode> find(String collection, Map<String, String> where, int limit, int depth, boolean draft) throws IOException;
 
     /**
+     * Возвращает все документы коллекции, проходя по страницам результата.
+     */
+    List<JsonNode> findAll(String collection, Map<String, String> where, int depth) throws IOException;
+
+    /**
      * Возвращает документ по ID или {@code null}, если его нет.
      */
     JsonNode findById(String collection, long id, int depth, boolean draft) throws IOException;

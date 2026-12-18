@@ -309,6 +309,175 @@ public class CmsUploader {
                 campaignId, pageId, toAdd.size(), docsAdded, uploaded);
     }
 
+    // ------------------------------------------------------------------ сверка реестра с CMS
+
+    /** Итог сверки медиафайлов. */
+    public record MediaSyncResult(int totalInCms, int matched, int alreadyKnown, int cleared, int notFound) {
+    }
+
+    /** Итог сверки одной кампании. */
+    public record SyncResult(String title, Long pageId, int inCms, int pending, int changed, String note) {
+    }
+
+    /**
+     * Находит в «Медиафайлах» CMS уже загруженные файлы (в том числе загруженные вручную) по имени файла
+     * и размеру и записывает их ID в реестр. ID, которых в CMS больше нет, из реестра убираются.
+     * В CMS ничего не меняется.
+     */
+    public MediaSyncResult syncMedia() throws IOException {
+        List<JsonNode> all = api.findAll(config.media(), Map.of(), 0);
+        Map<String, List<JsonNode>> byName = new LinkedHashMap<>();
+        Set<Long> ids = new HashSet<>();
+        for (JsonNode m : all) {
+            ids.add(m.path("id").asLong());
+            byName.computeIfAbsent(baseFileName(m.path("filename").asText("")), k -> new ArrayList<>()).add(m);
+        }
+
+        int matched = 0;
+        int known = 0;
+        int cleared = 0;
+        int notFound = 0;
+        for (DocumentRecord doc : registry.getAllDocuments()) {
+            if (doc.cmsMediaId() != null && ids.contains(doc.cmsMediaId())) {
+                known++;
+                continue;
+            }
+            Long found = null;
+            for (JsonNode m : byName.getOrDefault(baseFileName(uploadFileName(doc)), List.of())) {
+                if (m.path("filesize").asLong(-1) == doc.sizeBytes()) {
+                    found = m.path("id").asLong();
+                    break;
+                }
+            }
+            if (found != null) {
+                registry.setCmsMediaId(doc.sha256(), found);
+                matched++;
+            } else {
+                if (doc.cmsMediaId() != null) {
+                    registry.setCmsMediaId(doc.sha256(), null);
+                    cleared++;
+                }
+                notFound++;
+            }
+        }
+        registry.saveIfDirty();
+        return new MediaSyncResult(all.size(), matched, known, cleared, notFound);
+    }
+
+    /**
+     * Пересчитывает статусы мест публикации кампании по фактическому содержимому её страницы в CMS:
+     * документ считается заведённым, если на странице есть его файл (по ID медиафайла) или документ
+     * с тем же названием. Всё, чего на странице нет, возвращается в {@code PENDING}. В CMS ничего не меняется.
+     * Перед вызовом стоит выполнить {@link #syncMedia()}.
+     */
+    public SyncResult syncElection(String electionUrl) {
+        List<RegistryStore.PlacedDocument> placements = registry.getElectionPlacementsOrdered(electionUrl);
+        if (placements.isEmpty()) {
+            return new SyncResult(electionUrl, null, 0, 0, 0, "в реестре нет документов");
+        }
+        PlannedCampaign campaign = planCampaign(placements);
+        try {
+            JsonNode page = findOwnPage(campaign);
+            String note = page == null ? "страница кампании в CMS не найдена" : "";
+            Long pageId = page == null ? null : page.path("id").asLong();
+
+            Map<String, Set<String>> keysByAnchor = new LinkedHashMap<>();
+            if (page != null) {
+                for (JsonNode block : page.path("layout")) {
+                    Set<String> keys = keysByAnchor.computeIfAbsent(block.path("anchor").asText(""), k -> new HashSet<>());
+                    collectDocKeys(block.path("documents"), keys);
+                    block.path("groups").forEach(g -> collectDocKeys(g.path("documents"), keys));
+                }
+            }
+
+            int inCms = 0;
+            int pending = 0;
+            int changed = 0;
+            for (RegistryStore.PlacedDocument pd : placements) {
+                Placement p = pd.placement();
+                String anchor = tabs.resolve(p.sectionTab()).anchor();
+                Long mediaId = pd.document().cmsMediaId();
+                List<String> keys = new ArrayList<>();
+                if (mediaId != null) {
+                    keys.add("id:" + mediaId);
+                }
+                keys.add("name:" + compareName(documentName(pd)));
+
+                String foundAnchor = null;
+                if (keysByAnchor.getOrDefault(anchor, Set.of()).stream().anyMatch(keys::contains)) {
+                    foundAnchor = anchor;
+                } else {
+                    for (Map.Entry<String, Set<String>> e : keysByAnchor.entrySet()) {
+                        if (e.getValue().stream().anyMatch(keys::contains)) {
+                            foundAnchor = e.getKey();
+                            break;
+                        }
+                    }
+                }
+
+                CmsStatus status = foundAnchor != null ? CmsStatus.UPLOADED : CmsStatus.PENDING;
+                String cmsId = foundAnchor != null ? "pages/" + pageId + "#" + foundAnchor : null;
+                if (status == CmsStatus.UPLOADED) {
+                    inCms++;
+                } else {
+                    pending++;
+                }
+                if (p.cmsStatus() != status || !java.util.Objects.equals(p.cmsId(), cmsId)) {
+                    registry.updatePlacementCmsStatus(p.id(), status, cmsId);
+                    changed++;
+                }
+            }
+            registry.saveIfDirty();
+            return new SyncResult(campaign.title(), pageId, inCms, pending, changed, note);
+        } catch (Exception e) {
+            return new SyncResult(campaign.title(), null, 0, 0, 0, "ошибка: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Находит собственную страницу кампании: привязанную к кампании или созданную ранее по нашему слагу.
+     */
+    private JsonNode findOwnPage(PlannedCampaign campaign) throws IOException {
+        JsonNode existingCampaign = findCampaign(campaign);
+        Long linked = existingCampaign == null ? null : relationId(existingCampaign.get("page"));
+        if (linked != null) {
+            JsonNode page = api.findById(config.pages(), linked, 0, true);
+            if (page != null && isCampaignPage(page, campaign.title())) {
+                return page;
+            }
+        }
+        String slug = Slugify.slugify(campaign.title()) + "-" + campaign.dates().start().getYear();
+        List<JsonNode> bySlug = api.find(config.pages(), Map.of("where[slug][equals]", slug), 1, 0, true);
+        if (!bySlug.isEmpty() && isCampaignPage(bySlug.getFirst(), campaign.title())) {
+            return api.findById(config.pages(), bySlug.getFirst().path("id").asLong(), 0, true);
+        }
+        return null;
+    }
+
+    private static void collectDocKeys(JsonNode docs, Set<String> keys) {
+        for (JsonNode d : docs) {
+            Long id = relationId(d.get("file"));
+            if (id != null) {
+                keys.add("id:" + id);
+            }
+            String name = d.path("name").asText("");
+            if (!name.isBlank()) {
+                keys.add("name:" + compareName(name));
+            }
+        }
+    }
+
+    /** Название для сравнения: без регистра, кавычек, «ё» и лишних пробелов. */
+    static String compareName(String s) {
+        return clean(s).toLowerCase(Locale.ROOT).replace('ё', 'е')
+                .replaceAll("[\"«»“”„'’]", "").replaceAll("\\s+", " ").replaceAll("[.\\s]+$", "").trim();
+    }
+
+    /** Имя файла без суффикса, который Payload добавляет к дублям: «doc-1.pdf» → «doc.pdf». */
+    static String baseFileName(String fileName) {
+        return fileName.toLowerCase(Locale.ROOT).replaceAll("-\\d+(\\.[^.]+)$", "$1");
+    }
+
     // ------------------------------------------------------------------ тела запросов
 
     ObjectNode buildPageBody(PlannedCampaign campaign, List<PlannedBlock> toAdd, Map<String, Long> mediaBySha,
