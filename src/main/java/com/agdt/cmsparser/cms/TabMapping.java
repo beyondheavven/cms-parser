@@ -89,6 +89,43 @@ public final class TabMapping {
     }
 
     /**
+     * Все стандартные якоря разделов.
+     */
+    public java.util.Set<String> anchors() {
+        java.util.Set<String> set = new java.util.LinkedHashSet<>();
+        byKey.values().forEach(t -> set.add(t.anchor()));
+        return set;
+    }
+
+    /**
+     * Определяет раздел блока страницы: по якорю, если он стандартный, иначе по подзаголовку/названию блока.
+     */
+    public String sectionOf(com.fasterxml.jackson.databind.JsonNode block) {
+        String anchor = block.path("anchor").asText("");
+        if (anchors().contains(anchor)) {
+            return anchor;
+        }
+        for (String field : new String[]{"subtitle", "blockName", "title"}) {
+            Optional<Tab> t = find(block.path(field).asText(""));
+            if (t.isPresent()) {
+                return t.get().anchor();
+            }
+        }
+        return anchor;
+    }
+
+    /**
+     * Определяет раздел пункта навигации: по якорю, если он стандартный, иначе по подписи.
+     */
+    public String sectionOfNav(com.fasterxml.jackson.databind.JsonNode navItem) {
+        String anchor = navItem.path("anchor").asText("");
+        if (anchors().contains(anchor)) {
+            return anchor;
+        }
+        return find(navItem.path("label").asText("")).map(Tab::anchor).orElse(anchor);
+    }
+
+    /**
      * Возвращает пункт навигации; для неизвестной вкладки якорь строится из названия.
      */
     public Tab resolve(String oldTabName) {

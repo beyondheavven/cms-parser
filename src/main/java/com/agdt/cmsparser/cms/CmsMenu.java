@@ -139,6 +139,47 @@ public class CmsMenu {
                 totalIn, totalPending, totalChanged);
     }
 
+    /**
+     * Ищет на страницах кампаний повторяющиеся разделы (например, два «Общая информация») и после подтверждения
+     * оставляет раздел со стандартным якорем, перенося в него недостающие документы из дублей.
+     */
+    public void dedupe(BufferedReader in, PrintStream out, boolean confirm) throws IOException {
+        CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));
+        TabMapping tabs = TabMapping.load(projectDir.resolve("cms-tabs.txt"));
+        out.println("CMS: " + config.baseUrl());
+        PayloadClient client = new PayloadClient(config);
+        out.println("Вход выполнен: " + CmsCredentials.authenticate(client, in, out));
+        CmsUploader uploader = new CmsUploader(config, client, registry, files, tabs,
+                projectDir.resolve("cms-export").resolve("dry-run"), out, LocalDate.now());
+
+        out.println("\nИщу дубли разделов на страницах кампаний (общие страницы не проверяются)...");
+        List<CmsUploader.DedupResult> plan = uploader.dedupeCampaignPages(false);
+        int pages = 0;
+        for (CmsUploader.DedupResult r : plan) {
+            if (!r.changed()) {
+                continue;
+            }
+            pages++;
+            out.printf("%n  Страница «%s» (id %d): %s/collections/%s/%d%n", r.pageTitle(), r.pageId(),
+                    config.baseUrl(), config.pages(), r.pageId());
+            r.actions().forEach(a -> out.println("    - " + a));
+        }
+        out.printf("%nПроверено страниц: %d, с дублями: %d%n", plan.size(), pages);
+        if (pages == 0) {
+            return;
+        }
+        if (confirm) {
+            String ok = prompt(in, out, "Применить изменения в CMS? (да/нет): ");
+            if (ok == null || !ok.trim().equalsIgnoreCase("да")) {
+                out.println("Отменено, в CMS ничего не изменено.");
+                return;
+            }
+        }
+        List<CmsUploader.DedupResult> applied = uploader.dedupeCampaignPages(true);
+        out.printf("Готово: исправлено страниц: %d. Прежние версии доступны во вкладке Versions каждой страницы.%n",
+                applied.stream().filter(CmsUploader.DedupResult::changed).count());
+    }
+
     private void run(List<String> electionUrls, Mode mode, BufferedReader in, PrintStream out, boolean confirm)
             throws IOException {
         CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));

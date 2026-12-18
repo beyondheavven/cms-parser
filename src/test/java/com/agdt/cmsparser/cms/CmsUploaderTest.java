@@ -249,6 +249,68 @@ class CmsUploaderTest {
     }
 
     @Test
+    void duplicateSectionsAreMergedIntoGeneralInfoAndRemoved() throws Exception {
+        long pageId = cms.insert("pages", """
+                {"title":"%s",
+                 "anchorNav":[{"anchor":"obshchaya-informatsiya","label":"Общая информация"},
+                              {"anchor":"general-info","label":"Общая информация"},
+                              {"anchor":"resolutions","label":"Постановления"}],
+                 "layout":[
+                   {"id":"a","blockType":"documentList","anchor":"obshchaya-informatsiya","subtitle":"Общая информация","layout":"groups",
+                    "groups":[{"title":"Сообщения","documents":[{"name":"Документ А","file":5},{"name":"Документ Х","file":7}]}]},
+                   {"id":"b","blockType":"documentList","anchor":"general-info","subtitle":"Общая информация","layout":"groups",
+                    "groups":[{"title":"Сообщения","documents":[{"name":"Документ А","file":5}]}]},
+                   {"id":"c","blockType":"documentList","anchor":"resolutions","subtitle":"Постановления","groups":[]},
+                   {"id":"d","blockType":"text"}]}""".formatted(TITLE));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
+        long general = cms.insert("pages", """
+                {"title":"Общая информация","anchorNav":[{"anchor":"cammon-info","label":"Общая информация"},
+                 {"anchor":"general-info","label":"Общая информация"}],
+                 "layout":[{"blockType":"documentList","anchor":"general-info","subtitle":"Общая информация"},
+                           {"blockType":"documentList","anchor":"x","subtitle":"Общая информация"}]}""");
+        cms.insert("election-campaigns", """
+                {"title":"Выборы Президента Республики Беларусь","date":"2029-04-01T12:00:00.000Z","page":%d}""".formatted(general));
+        String generalBefore = cms.byId("pages", general).toString();
+
+        List<CmsUploader.DedupResult> preview = uploader(cms).dedupeCampaignPages(false);
+        assertTrue(preview.stream().anyMatch(CmsUploader.DedupResult::changed));
+        assertEquals("a", cms.byId("pages", pageId).path("layout").get(0).path("id").asText(), "предпросмотр ничего не меняет");
+
+        uploader(cms).dedupeCampaignPages(true);
+
+        JsonNode page = cms.byId("pages", pageId);
+        assertEquals(List.of("general-info", "resolutions", ""), anchors(page.path("layout")));
+        assertEquals("b", page.path("layout").get(0).path("id").asText(), "оставлен блок с якорем general-info");
+        JsonNode docs = page.path("layout").get(0).path("groups").get(0).path("documents");
+        assertEquals(2, docs.size(), "документ Х перенесён из дубля, А не продублирован");
+        assertEquals("Документ Х", docs.get(1).path("name").asText());
+        assertEquals(List.of("general-info", "resolutions"), anchors(page.path("anchorNav")));
+        assertEquals(generalBefore, cms.byId("pages", general).toString(), "общая страница не тронута");
+
+        assertTrue(uploader(cms).dedupeCampaignPages(false).stream().noneMatch(CmsUploader.DedupResult::changed),
+                "повторная проверка дублей не находит");
+    }
+
+    @Test
+    void uploadDoesNotCreateSecondGeneralInfoWhenSectionHasOtherAnchor() throws Exception {
+        long pageId = cms.insert("pages", """
+                {"title":"%s","anchorNav":[{"anchor":"obshchaya","label":"Общая информация"}],
+                 "layout":[{"blockType":"documentList","anchor":"obshchaya","subtitle":"Общая информация","layout":"groups",
+                            "groups":[]}]}""".formatted(TITLE));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
+
+        uploader(cms).upload(E, false);
+
+        JsonNode page = cms.byId("pages", pageId);
+        assertEquals(List.of("obshchaya", "resolutions", "election-commissions", "results"), anchors(page.path("layout")),
+                "документы дописаны в существующий раздел, второй «Общая информация» не создан");
+        assertEquals(List.of("obshchaya", "resolutions", "election-commissions", "results"), anchors(page.path("anchorNav")));
+        assertEquals(List.of("Сообщения", "Презентация"), groupTitles(page.path("layout").get(0)));
+    }
+
+    @Test
     void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
         CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
                 project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));

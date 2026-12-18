@@ -121,6 +121,13 @@ public class ConsoleApp {
                     case "8" -> verifyFiles(true);
                     case "9" -> purgeAllInteractive();
                     case "11" -> syncWithCms();
+                    case "12" -> {
+                        if (cmsMenu == null) {
+                            out.println("Работа с CMS не настроена.");
+                        } else {
+                            cmsMenu.dedupe(in, out, true);
+                        }
+                    }
                     case "10" -> {
                         if (cmsMenu == null) {
                             out.println("Перенос в CMS не настроен.");
@@ -132,7 +139,7 @@ public class ConsoleApp {
                         out.println("Выход.");
                         return;
                     }
-                    default -> out.println("Неизвестная команда. Введите число от 0 до 11.");
+                    default -> out.println("Неизвестная команда. Введите число от 0 до 12.");
                 }
             } catch (Exception e) {
                 System.err.printf("[ERROR] Ошибка выполнения команды: %s%n", e.getMessage());
@@ -170,6 +177,7 @@ public class ConsoleApp {
         out.println("9. Удалить ВСЕ скачанные документы и очистить реестр");
         out.println("10. Перенести кампании в CMS (новый сайт)");
         out.println("11. Обновить реестр: пересканировать старый сайт и сверить с CMS");
+        out.println("12. Найти и убрать дубли разделов на страницах кампаний в CMS");
         out.println("0. Выход");
     }
 

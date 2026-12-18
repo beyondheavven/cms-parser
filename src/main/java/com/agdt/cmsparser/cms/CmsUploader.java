@@ -342,11 +342,12 @@ public class CmsUploader {
     }
 
     /** Ключи документов страницы по якорям разделов: «id:<медиафайл>» и «name:<название>». */
-    private static Map<String, Set<String>> pageDocKeys(JsonNode page) {
+    private Map<String, Set<String>> pageDocKeys(JsonNode page) {
         Map<String, Set<String>> keysByAnchor = new LinkedHashMap<>();
         if (page != null) {
             for (JsonNode block : page.path("layout")) {
-                Set<String> keys = keysByAnchor.computeIfAbsent(block.path("anchor").asText(""), k -> new HashSet<>());
+                // Раздел определяем и по названию: «Общая информация» с нестандартным якорем — тот же раздел
+                Set<String> keys = keysByAnchor.computeIfAbsent(tabs.sectionOf(block), k -> new HashSet<>());
                 collectDocKeys(block.path("documents"), keys);
                 block.path("groups").forEach(g -> collectDocKeys(g.path("documents"), keys));
             }
@@ -546,6 +547,204 @@ public class CmsUploader {
         return fileName.toLowerCase(Locale.ROOT).replaceAll("-\\d+(\\.[^.]+)$", "$1");
     }
 
+    // ------------------------------------------------------------------ дубли разделов
+
+    /** Итог проверки одной страницы на дубли разделов. */
+    public record DedupResult(long pageId, String pageTitle, List<String> actions) {
+        public boolean changed() {
+            return !actions.isEmpty();
+        }
+    }
+
+    /**
+     * Проверяет собственные страницы всех кампаний CMS на повторяющиеся разделы (блоки «Список документов»
+     * одного раздела, например два «Общая информация») и повторяющиеся пункты навигации.
+     * Оставляется блок со стандартным якорем ({@code general-info} и т.п.), документы из дублей, которых в нём нет,
+     * переносятся в него, дубли удаляются. Общие страницы (не названные как выборы или с несколькими кампаниями)
+     * не трогаются.
+     *
+     * @param apply {@code false} — только показать, что будет сделано
+     */
+    public List<DedupResult> dedupeCampaignPages(boolean apply) throws IOException {
+        List<JsonNode> campaigns = api.findAll(config.campaigns(), Map.of(), 0);
+        Map<Long, List<JsonNode>> byPage = new LinkedHashMap<>();
+        for (JsonNode c : campaigns) {
+            Long pid = relationId(c.get("page"));
+            if (pid != null) {
+                byPage.computeIfAbsent(pid, k -> new ArrayList<>()).add(c);
+            }
+        }
+        Set<Long> pageIds = new LinkedHashSet<>();
+        for (Map.Entry<Long, List<JsonNode>> e : byPage.entrySet()) {
+            if (e.getValue().size() == 1) {
+                pageIds.add(e.getKey());
+            }
+        }
+        // Страницы, созданные этой программой, ищем и по слагу (на случай, если кампания ещё не перепривязана)
+        for (RegistryStore.ElectionSummary s : registry.getElectionSummaries()) {
+            List<RegistryStore.PlacedDocument> pl = registry.getElectionPlacementsOrdered(s.electionUrl());
+            if (!pl.isEmpty()) {
+                PlannedCampaign pc = planCampaign(pl);
+                api.find(config.pages(), Map.of("where[slug][equals]", pageSlug(pc)), 1, 0, true)
+                        .forEach(p -> {
+                            long id = p.path("id").asLong();
+                            if (!byPage.containsKey(id) || byPage.get(id).size() == 1) {
+                                pageIds.add(id);
+                            }
+                        });
+            }
+        }
+
+        List<DedupResult> results = new ArrayList<>();
+        for (Long pageId : pageIds) {
+            JsonNode page = api.findById(config.pages(), pageId, 0, true);
+            if (page == null) {
+                continue;
+            }
+            List<JsonNode> owners = byPage.getOrDefault(pageId, List.of());
+            String ownerTitle = owners.isEmpty() ? page.path("title").asText() : owners.getFirst().path("title").asText();
+            if (!isCampaignPage(page, ownerTitle)) {
+                continue; // общая страница («Общая информация» из «О комиссии» и т.п.) — не трогаем
+            }
+            List<String> actions = new ArrayList<>();
+            ObjectNode body = dedupePage(page, actions);
+            if (!actions.isEmpty() && apply) {
+                api.update(config.pages(), pageId, body);
+            }
+            results.add(new DedupResult(pageId, page.path("title").asText(), actions));
+        }
+        return results;
+    }
+
+    /**
+     * Убирает повторяющиеся разделы и пункты навигации на одной странице. Возвращает тело запроса
+     * ({@code anchorNav}, {@code layout}, {@code _status}); список действий пополняется описаниями изменений.
+     */
+    ObjectNode dedupePage(JsonNode page, List<String> actions) {
+        ObjectNode body = mapper.createObjectNode();
+        ArrayNode layout = body.putArray("layout");
+        Map<String, ObjectNode> keeperBySection = new LinkedHashMap<>();
+        Map<String, Integer> keeperIndex = new LinkedHashMap<>();
+        Map<String, List<Integer>> blocksBySection = new LinkedHashMap<>();
+        List<JsonNode> blocks = new ArrayList<>();
+        page.path("layout").forEach(blocks::add);
+
+        // 1. Для каждого раздела выбираем блок, который остаётся: со стандартным якорем, иначе первый
+        for (int i = 0; i < blocks.size(); i++) {
+            if (BLOCK_TYPE.equals(blocks.get(i).path("blockType").asText())) {
+                blocksBySection.computeIfAbsent(tabs.sectionOf(blocks.get(i)), k -> new ArrayList<>()).add(i);
+            }
+        }
+        for (Map.Entry<String, List<Integer>> e : blocksBySection.entrySet()) {
+            int idx = e.getValue().stream()
+                    .filter(i -> e.getKey().equals(blocks.get(i).path("anchor").asText()))
+                    .findFirst().orElse(e.getValue().getFirst());
+            ObjectNode keeper = (ObjectNode) blocks.get(idx).deepCopy();
+            if (e.getValue().size() > 1 && tabs.anchors().contains(e.getKey()) && !e.getKey().equals(keeper.path("anchor").asText())) {
+                actions.add("якорь раздела «" + label(keeper) + "» #" + keeper.path("anchor").asText() + " → #" + e.getKey());
+                keeper.put("anchor", e.getKey());
+            }
+            keeperBySection.put(e.getKey(), keeper);
+            keeperIndex.put(e.getKey(), idx);
+        }
+
+        // 2. Собираем layout: прочие блоки и оставляемые — на местах первого появления раздела, дубли убираем
+        Set<String> placed = new HashSet<>();
+        for (int i = 0; i < blocks.size(); i++) {
+            JsonNode b = blocks.get(i);
+            if (!BLOCK_TYPE.equals(b.path("blockType").asText())) {
+                layout.add(b.deepCopy());
+                continue;
+            }
+            String section = tabs.sectionOf(b);
+            ObjectNode keeper = keeperBySection.get(section);
+            if (placed.add(section)) {
+                layout.add(keeper);
+            }
+            if (keeperIndex.get(section) == i) {
+                continue;
+            }
+            int moved = moveMissingDocs(b, keeper);
+            actions.add("удалён дубль раздела «" + label(b) + "» #" + b.path("anchor").asText()
+                    + (moved > 0 ? ", перенесено документов в основной блок: " + moved : ", все документы уже были в основном блоке"));
+        }
+
+        // 3. Навигация: по одному пункту на раздел, якорь — как у оставленного блока
+        ArrayNode nav = body.putArray("anchorNav");
+        Set<String> navSections = new HashSet<>();
+        for (JsonNode n : page.path("anchorNav")) {
+            String section = tabs.sectionOfNav(n);
+            if (!navSections.add(section)) {
+                actions.add("удалён повторный пункт навигации «" + n.path("label").asText() + "» #" + n.path("anchor").asText());
+                continue;
+            }
+            ObjectNode item = (ObjectNode) n.deepCopy();
+            ObjectNode keeper = keeperBySection.get(section);
+            if (keeper != null && !keeper.path("anchor").asText().equals(item.path("anchor").asText())) {
+                actions.add("пункт навигации «" + item.path("label").asText() + "» #" + item.path("anchor").asText()
+                        + " → #" + keeper.path("anchor").asText());
+                item.put("anchor", keeper.path("anchor").asText());
+            }
+            nav.add(item);
+        }
+        body.put("_status", config.publish() ? "published" : "draft");
+        return body;
+    }
+
+    /** Переносит из дубля в основной блок документы, которых там нет (по ID файла или названию). */
+    private int moveMissingDocs(JsonNode dup, ObjectNode keeper) {
+        Set<String> keys = new HashSet<>();
+        collectDocKeys(keeper.path("documents"), keys);
+        keeper.path("groups").forEach(g -> collectDocKeys(g.path("documents"), keys));
+
+        ArrayNode groups = keeper.has("groups") && keeper.get("groups").isArray()
+                ? (ArrayNode) keeper.get("groups") : keeper.putArray("groups");
+        int moved = 0;
+        List<JsonNode[]> pairs = new ArrayList<>(); // [группа-источник, документ]
+        dup.path("groups").forEach(g -> g.path("documents").forEach(d -> pairs.add(new JsonNode[]{g, d})));
+        dup.path("documents").forEach(d -> pairs.add(new JsonNode[]{null, d}));
+        for (JsonNode[] pair : pairs) {
+            JsonNode d = pair[1];
+            Set<String> docKeys = new HashSet<>();
+            collectDocKeys(mapper.createArrayNode().add(d.deepCopy()), docKeys);
+            if (docKeys.stream().anyMatch(keys::contains)) {
+                continue;
+            }
+            String groupTitle = pair[0] != null ? pair[0].path("title").asText("") : "";
+            if (groupTitle.isBlank()) {
+                groupTitle = d.path("name").asText("Документы");
+            }
+            ObjectNode target = null;
+            for (JsonNode g : groups) {
+                if (compareName(g.path("title").asText()).equals(compareName(groupTitle))) {
+                    target = (ObjectNode) g;
+                    break;
+                }
+            }
+            if (target == null) {
+                target = groups.addObject();
+                target.put("title", groupTitle);
+                target.putArray("documents");
+            }
+            ObjectNode copy = (ObjectNode) d.deepCopy();
+            copy.remove("id"); // строке массива Payload выдаст новый ID
+            ((ArrayNode) target.get("documents")).add(copy);
+            keys.addAll(docKeys);
+            moved++;
+        }
+        return moved;
+    }
+
+    private static String label(JsonNode block) {
+        for (String f : new String[]{"subtitle", "blockName", "title"}) {
+            String v = block.path(f).asText("");
+            if (!v.isBlank()) {
+                return v;
+            }
+        }
+        return "без названия";
+    }
+
     // ------------------------------------------------------------------ тела запросов
 
     /** Тело запроса страницы и сколько разделов добавлено/дополнено. */
@@ -578,7 +777,7 @@ public class CmsUploader {
         }
 
         Set<String> navAnchors = new HashSet<>();
-        nav.forEach(n -> navAnchors.add(n.path("anchor").asText()));
+        nav.forEach(n -> navAnchors.add(tabs.sectionOfNav(n)));
         int newBlocks = 0;
         int extended = 0;
         for (PlannedBlock b : missing) {
@@ -589,7 +788,7 @@ public class CmsUploader {
             }
             ObjectNode existingBlock = null;
             for (JsonNode blk : layout) {
-                if (BLOCK_TYPE.equals(blk.path("blockType").asText()) && b.tab().anchor().equals(blk.path("anchor").asText())) {
+                if (BLOCK_TYPE.equals(blk.path("blockType").asText()) && b.tab().anchor().equals(tabs.sectionOf(blk))) {
                     existingBlock = (ObjectNode) blk;
                     break;
                 }
