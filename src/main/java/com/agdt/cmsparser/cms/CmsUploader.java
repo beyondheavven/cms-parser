@@ -58,6 +58,7 @@ public class CmsUploader {
     private final ObjectMapper mapper = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 
     private List<JsonNode> eventTypesCache;
+    private List<JsonNode> campaignsCache;
 
     /**
      * @param api       клиент CMS; {@code null} — только пробный режим без обращения к CMS
@@ -300,7 +301,11 @@ public class CmsUploader {
 
         if (existingCampaign == null) {
             campaignBody.put("page", pageId);
-            campaignId = api.create(config.campaigns(), campaignBody).get("id").asLong();
+            JsonNode created = api.create(config.campaigns(), campaignBody);
+            campaignId = created.get("id").asLong();
+            if (campaignsCache != null) {
+                campaignsCache.add(created);
+            }
         } else if (!pageId.equals(relationId(existingCampaign.get("page")))) {
             // Кампания без страницы или со ссылкой на общую страницу → привязываем её собственную
             ObjectNode link = mapper.createObjectNode();
@@ -687,40 +692,79 @@ public class CmsUploader {
     // ------------------------------------------------------------------ поиск в CMS
 
     private JsonNode findCampaign(PlannedCampaign campaign) throws IOException {
+        // Кампаний немного — берём все и сравниваем названия сами: фильтр API не прощает
+        // неразрывных пробелов, лишних пробелов и разницы в регистре
+        if (campaignsCache == null) {
+            campaignsCache = new ArrayList<>(api.findAll(config.campaigns(), Map.of(), 0));
+        }
+        String title = normalizeTitle(campaign.title());
         int year = campaign.dates().start().getYear();
-        Map<String, String> where = new LinkedHashMap<>();
-        where.put("where[title][equals]", campaign.title());
-        where.put("where[date][greater_than_equal]", year + "-01-01T00:00:00.000Z");
-        where.put("where[date][less_than]", (year + 1) + "-01-01T00:00:00.000Z");
-        List<JsonNode> found = api.find(config.campaigns(), where, 5, 0, false);
-        if (found.size() > 1) {
+        List<JsonNode> sameTitle = new ArrayList<>();
+        List<JsonNode> sameYear = new ArrayList<>();
+        for (JsonNode c : campaignsCache) {
+            if (!normalizeTitle(c.path("title").asText("")).equals(title)) {
+                continue;
+            }
+            sameTitle.add(c);
+            if (c.path("date").asText("").startsWith(year + "-")) {
+                sameYear.add(c);
+            }
+        }
+        if (sameYear.size() > 1) {
             throw new IOException("В CMS несколько кампаний «" + campaign.title() + "» за " + year + " — уберите дубль");
         }
-        if (found.size() == 1) {
-            return found.getFirst();
+        if (sameYear.size() == 1) {
+            return sameYear.getFirst();
         }
-        // Дата в CMS могла быть заведена иначе — пробуем только по названию, если оно уникально
-        List<JsonNode> byTitle = api.find(config.campaigns(), Map.of("where[title][equals]", campaign.title()), 2, 0, false);
-        return byTitle.size() == 1 ? byTitle.getFirst() : null;
+        // Дата в CMS могла быть заведена иначе — берём по названию, если оно уникально
+        return sameTitle.size() == 1 ? sameTitle.getFirst() : null;
     }
 
     private Long findEventType(String title) throws IOException {
         if (eventTypesCache == null) {
-            eventTypesCache = api.find(config.eventTypes(), Map.of(), 500, 0, false);
+            eventTypesCache = loadEventTypes();
         }
-        String t = title.toLowerCase(Locale.ROOT);
+        String t = normalizeTitle(title);
         JsonNode best = null;
         for (JsonNode type : eventTypesCache) {
-            String name = type.path("name").asText("").toLowerCase(Locale.ROOT).trim();
+            String name = normalizeTitle(type.path("name").asText(""));
             if (name.equals(t)) {
                 return type.get("id").asLong();
             }
             if (!name.isEmpty() && t.startsWith(name)
-                    && (best == null || name.length() > best.path("name").asText("").length())) {
+                    && (best == null || name.length() > normalizeTitle(best.path("name").asText("")).length())) {
                 best = type;
             }
         }
         return best == null ? null : best.get("id").asLong();
+    }
+
+    /**
+     * Загружает типы событий. Если коллекции с заданным в настройках слагом нет (404),
+     * ищет её среди доступных коллекций по слову «type» в слаге.
+     */
+    private List<JsonNode> loadEventTypes() throws IOException {
+        try {
+            return api.findAll(config.eventTypes(), Map.of(), 0);
+        } catch (PayloadClient.CmsHttpException e) {
+            if (e.status() != 404) {
+                throw e;
+            }
+        }
+        List<String> candidates = api.collectionSlugs().stream()
+                .filter(sl -> sl.toLowerCase(Locale.ROOT).contains("type"))
+                .filter(sl -> !sl.startsWith("payload-"))
+                .toList();
+        for (String slug : candidates) {
+            List<JsonNode> docs = api.findAll(slug, Map.of(), 0);
+            if (!docs.isEmpty() && docs.getFirst().has("name")) {
+                out.printf("  [i] Коллекция «Типы событий» найдена: %s (укажите cms.collection.eventTypes=%s в cms.properties)%n",
+                        slug, slug);
+                return docs;
+            }
+        }
+        throw new IOException("Не найдена коллекция «Типы событий» (пробовали «" + config.eventTypes() + "» и " + candidates
+                + "). Откройте её в админке и укажите слаг из адреса в cms.properties: cms.collection.eventTypes=…");
     }
 
     private Long findExistingMedia(DocumentRecord doc) throws IOException {

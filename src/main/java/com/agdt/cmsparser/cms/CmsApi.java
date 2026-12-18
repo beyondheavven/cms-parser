@@ -28,6 +28,11 @@ public interface CmsApi {
     List<JsonNode> findAll(String collection, Map<String, String> where, int depth) throws IOException;
 
     /**
+     * Возвращает слаги коллекций, доступных пользователю (Payload: {@code GET /api/access}).
+     */
+    List<String> collectionSlugs() throws IOException;
+
+    /**
      * Возвращает документ по ID или {@code null}, если его нет.
      */
     JsonNode findById(String collection, long id, int depth, boolean draft) throws IOException;

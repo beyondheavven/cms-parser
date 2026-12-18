@@ -115,6 +115,14 @@ public class PayloadClient implements CmsApi {
     }
 
     @Override
+    public List<String> collectionSlugs() throws IOException {
+        JsonNode res = send(authorized(HttpRequest.newBuilder(uri("/access"))).GET());
+        List<String> slugs = new ArrayList<>();
+        res.path("collections").fieldNames().forEachRemaining(slugs::add);
+        return slugs;
+    }
+
+    @Override
     public JsonNode findById(String collection, long id, int depth, boolean draft) throws IOException {
         String q = "?depth=" + depth + (draft ? "&draft=true" : "");
         try {

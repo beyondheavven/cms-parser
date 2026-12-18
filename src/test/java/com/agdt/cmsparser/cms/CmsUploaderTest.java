@@ -48,8 +48,9 @@ class CmsUploaderTest {
         cms = new FakeCms();
         config = CmsConfig.load(null);
 
-        cms.insert("event-types", "{\"name\":\"Выборы депутатов Палаты представителей Национального собрания Республики Беларусь\"}");
-        cms.insert("event-types", "{\"name\":\"Выборы Президента Республики Беларусь\"}");
+        // Слаг коллекции типов отличается от настроенного «event-types» — программа должна найти её сама
+        cms.insert("election-event-types", "{\"name\":\"Выборы депутатов Палаты представителей Национального собрания Республики Беларусь\"}");
+        cms.insert("election-event-types", "{\"name\":\"Выборы Президента Республики Беларусь\"}");
 
         int order = 0;
         addDoc("soob1.pdf", "Общая информация", "Сообщения", "", "Сообщение о выдвижении", order++);
@@ -236,6 +237,18 @@ class CmsUploaderTest {
     }
 
     @Test
+    void existingCampaignIsFoundDespiteCaseAndNonBreakingSpaces() throws Exception {
+        String cmsTitle = TITLE.toUpperCase().replace(' ', '\u00A0') + "  ";
+        long id = cms.insert("election-campaigns",
+                new ObjectMapper().createObjectNode().put("title", cmsTitle).put("date", "2012-09-23T12:00:00.000Z").toString());
+
+        CmsUploader.Result r = uploader(cms).upload(E, false);
+
+        assertEquals(id, r.campaignId(), r.message());
+        assertEquals(1, cms.all("election-campaigns").size(), "дубль не создан, тип не понадобился");
+    }
+
+    @Test
     void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
         CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
                 project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
@@ -306,7 +319,11 @@ class CmsUploaderTest {
         }
 
         @Override
-        public List<JsonNode> find(String collection, Map<String, String> where, int limit, int depth, boolean draft) {
+        public List<JsonNode> find(String collection, Map<String, String> where, int limit, int depth, boolean draft)
+                throws IOException {
+            if (!data.containsKey(collection) && !List.of("pages", "media", "election-campaigns").contains(collection)) {
+                throw new PayloadClient.CmsHttpException(404, "Route not found /api/" + collection);
+            }
             List<JsonNode> res = new ArrayList<>();
             for (JsonNode n : all(collection)) {
                 boolean ok = true;
@@ -328,8 +345,13 @@ class CmsUploaderTest {
         }
 
         @Override
-        public List<JsonNode> findAll(String collection, Map<String, String> where, int depth) {
+        public List<JsonNode> findAll(String collection, Map<String, String> where, int depth) throws IOException {
             return find(collection, where, Integer.MAX_VALUE, depth, false);
+        }
+
+        @Override
+        public List<String> collectionSlugs() {
+            return new ArrayList<>(data.keySet());
         }
 
         @Override
