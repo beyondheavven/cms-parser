@@ -104,7 +104,7 @@ class CmsUploaderTest {
 
     @Test
     void existingPageGetsOnlyMissingBlocksAndExistingMediaIsReused() throws Exception {
-        long mediaId = cms.insert("media", "{\"filename\":\"soob1.pdf\",\"filesize\":9,\"folder\":16}");
+        long mediaId = cms.insert("media", "{\"filename\":\"soob1.pdf\",\"filesize\":11,\"folder\":16}");
         long pageId = cms.insert("pages", """
                 {"title":"%s","anchorNav":[{"anchor":"general-info","label":"Общая информация"}],
                  "layout":[{"blockType":"documentList","anchor":"general-info","groups":[{"title":"Вручную","documents":[]}]}],
@@ -121,9 +121,12 @@ class CmsUploaderTest {
                 "блок, заполненный вручную, не трогается");
         assertEquals(1, cms.all("election-campaigns").size(), "дубль кампании не создан");
         assertEquals(1, cms.all("pages").size());
-        // soob1 только в «Общей информации», которая уже есть → его не грузим; soob2 нужен для «Итогов»
+        // Недостающие документы дописаны в существующий раздел, уже загруженный soob1 переиспользован
         assertTrue(cms.all("media").stream().noneMatch(m -> m.path("id").asLong() != mediaId
-                && m.path("filename").asText().equals("soob1.pdf")));
+                && m.path("filename").asText().equals("soob1.pdf")), "soob1 не загружен повторно");
+        JsonNode general = page.path("layout").get(0);
+        assertEquals(List.of("Вручную", "Сообщения", "Презентация"), groupTitles(general));
+        assertEquals(mediaId, general.path("groups").get(1).path("documents").get(0).path("file").asLong());
     }
 
     @Test
@@ -189,6 +192,50 @@ class CmsUploaderTest {
     }
 
     @Test
+    void partlyFilledSectionGetsOnlyMissingDocuments() throws Exception {
+        long soob1 = cms.insert("media", "{\"filename\":\"soob1.pdf\",\"filesize\":11}");
+        long pageId = cms.insert("pages", """
+                {"title":"%s","anchorNav":[{"anchor":"general-info","label":"Общая информация"}],
+                 "layout":[{"blockType":"documentList","anchor":"general-info","layout":"groups","groups":[
+                   {"title":"Сообщения","documents":[{"name":"Сообщение о выдвижении (вручную)","file":%d}]}]}]}"""
+                .formatted(TITLE, soob1));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
+
+        CmsUploader.Result r = uploader(cms).upload(E, false);
+
+        assertEquals(CmsUploader.Outcome.UPDATED, r.outcome(), r.message());
+        JsonNode general = cms.byId("pages", pageId).path("layout").get(0);
+        JsonNode messages = general.path("groups").get(0).path("documents");
+        assertEquals(2, messages.size(), "в «Сообщения» дописан только soob2, soob1 (уже есть по ID) не продублирован");
+        assertEquals("Сообщение о выдвижении (вручную)", messages.get(0).path("name").asText(), "заведённое вручную не изменено");
+        assertEquals(List.of("Сообщения", "Презентация"), groupTitles(general));
+        assertEquals(1, cms.all("media").stream().filter(m -> m.path("filename").asText().equals("soob1.pdf")).count());
+        assertEquals(0, registry.getPlacements(E, CmsStatus.PENDING).size(), "и уже бывшие, и добавленные отмечены");
+
+        CmsUploader.Result again = uploader(cms).upload(E, false);
+        assertEquals(CmsUploader.Outcome.SKIPPED, again.outcome(), "второй запуск: всё уже есть");
+    }
+
+    @Test
+    void pageSharedByOtherCampaignsIsNotUsed() throws Exception {
+        long shared = cms.insert("pages", """
+                {"title":"%s","layout":[],"_status":"published"}""".formatted(TITLE));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2008-09-28T12:00:00.000Z","page":%d}""".formatted(TITLE, shared));
+        long ours = cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, shared));
+
+        CmsUploader.Result r = uploader(cms).upload(E, false);
+
+        assertEquals(CmsUploader.Outcome.UPDATED, r.outcome(), r.message());
+        assertTrue(r.message().contains("общая страница"), r.message());
+        assertEquals(0, cms.byId("pages", shared).path("layout").size(), "общая страница не изменена");
+        assertEquals(r.pageId(), cms.byId("election-campaigns", ours).path("page").asLong());
+        assertEquals(shared, cms.all("election-campaigns").getFirst().path("page").asLong(), "другая кампания не тронута");
+    }
+
+    @Test
     void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
         CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
                 project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
@@ -223,6 +270,12 @@ class CmsUploaderTest {
 
     private static Placement place(String url, String tab, String item, String sub, String link, int order) {
         return new Placement(null, url, "2012", "23 сентября", TITLE, E, tab, item, sub, link, order, CmsStatus.PENDING, null);
+    }
+
+    private static List<String> groupTitles(JsonNode block) {
+        List<String> l = new ArrayList<>();
+        block.path("groups").forEach(g -> l.add(g.path("title").asText()));
+        return l;
     }
 
     private static List<String> anchors(JsonNode arr) {

@@ -199,114 +199,203 @@ public class CmsUploader {
                     campaign.dates().start(), campaign.dates().end() == null ? "" : " … " + campaign.dates().end());
         }
 
-        // 1. Кампания и её страница в CMS
+        // 1. Кампания и её собственная страница в CMS
         JsonNode existingCampaign = api == null ? null : findCampaign(campaign);
         Long campaignId = existingCampaign == null ? null : existingCampaign.get("id").asLong();
-        Long pageId = existingCampaign == null ? null : relationId(existingCampaign.get("page"));
+        String slug = pageSlug(campaign);
+        OwnPage own = api == null ? new OwnPage(null, "") : findOwnPage(campaign, existingCampaign, slug);
+        JsonNode existingPage = own.page();
+        Long pageId = existingPage == null ? null : existingPage.get("id").asLong();
 
-        String slug = Slugify.slugify(campaign.title()) + "-" + campaign.dates().start().getYear();
-        String foreignPageNote = "";
-        if (pageId != null && api != null) {
-            // В поле «Страница кампании» может стоять общая страница (например, «Общая информация» из «О комиссии»).
-            // Дописывать в неё нельзя: у каждой кампании своя страница с названием выборов.
-            JsonNode linked = api.findById(config.pages(), pageId, 0, true);
-            if (linked == null || !isCampaignPage(linked, campaign.title())) {
-                foreignPageNote = " (вместо привязанной страницы «"
-                        + (linked == null ? "не найдена" : linked.path("title").asText()) + "», id " + pageId + ")";
-                pageId = null;
-            }
-        }
-        if (pageId == null && api != null) {
-            // Страница могла остаться от прошлого (прерванного) запуска — ищем по нашему слагу
-            List<JsonNode> bySlug = api.find(config.pages(), Map.of("where[slug][equals]", slug), 1, 0, true);
-            if (!bySlug.isEmpty() && isCampaignPage(bySlug.getFirst(), campaign.title())) {
-                pageId = bySlug.getFirst().get("id").asLong();
-            }
-        }
-        JsonNode existingPage = pageId == null || api == null ? null : api.findById(config.pages(), pageId, 0, true);
-
-        // 2. Какие блоки добавлять: на существующей странице — только отсутствующие якоря
-        Set<String> existingAnchors = new HashSet<>();
-        if (existingPage != null) {
-            existingPage.path("layout").forEach(b -> existingAnchors.add(b.path("anchor").asText()));
-        }
-        List<PlannedBlock> toAdd = blocks.stream().filter(b -> !existingAnchors.contains(b.tab().anchor())).toList();
-        if (existingPage != null && toAdd.isEmpty()) {
-            return new Result(campaign.title(), Outcome.SKIPPED,
-                    "страница уже содержит все разделы (id " + pageId + ")", campaignId, pageId, 0, 0, 0);
-        }
-
-        // 3. Медиафайлы
+        // 2. Какие документы уже есть на странице (по ID файла или по названию в том же разделе)
         Map<String, Long> mediaBySha = new LinkedHashMap<>();
+        for (PlannedBlock b : blocks) {
+            for (PlannedGroup g : b.groups()) {
+                for (PlannedDoc d : g.documents()) {
+                    DocumentRecord doc = d.source().document();
+                    if (!mediaBySha.containsKey(doc.sha256())) {
+                        Long id = findExistingMedia(doc);
+                        if (id != null) {
+                            mediaBySha.put(doc.sha256(), id);
+                        }
+                    }
+                }
+            }
+        }
+        Map<String, Set<String>> pageKeys = pageDocKeys(existingPage);
+        List<PlannedBlock> missing = new ArrayList<>();
+        List<Map.Entry<PlannedDoc, String>> present = new ArrayList<>();
+        for (PlannedBlock b : blocks) {
+            Set<String> keys = pageKeys.getOrDefault(b.tab().anchor(), Set.of());
+            List<PlannedGroup> missingGroups = new ArrayList<>();
+            for (PlannedGroup g : b.groups()) {
+                List<PlannedDoc> missingDocs = new ArrayList<>();
+                for (PlannedDoc d : g.documents()) {
+                    if (isOnPage(keys, d, mediaBySha)) {
+                        present.add(Map.entry(d, b.tab().anchor()));
+                    } else {
+                        missingDocs.add(d);
+                    }
+                }
+                if (!missingDocs.isEmpty()) {
+                    missingGroups.add(new PlannedGroup(g.title(), missingDocs));
+                }
+            }
+            if (!missingGroups.isEmpty()) {
+                missing.add(new PlannedBlock(b.tab(), b.oldTabNames(), missingGroups));
+            }
+        }
+        if (existingPage != null && missing.isEmpty()) {
+            if (!dryRun) {
+                markUploaded(present, pageId);
+            }
+            return new Result(campaign.title(), Outcome.SKIPPED,
+                    "все документы уже есть на странице (id " + pageId + ")", campaignId, pageId, 0, 0, 0);
+        }
+
+        // 3. Медиафайлы — только для недостающих документов
         List<String> toUploadNames = new ArrayList<>();
         int uploaded = 0;
-        for (PlannedBlock b : toAdd) {
+        for (PlannedBlock b : missing) {
             for (PlannedGroup g : b.groups()) {
                 for (PlannedDoc d : g.documents()) {
                     DocumentRecord doc = d.source().document();
                     if (mediaBySha.containsKey(doc.sha256())) {
                         continue;
                     }
-                    Long mediaId = findExistingMedia(doc);
-                    if (mediaId == null) {
-                        if (dryRun) {
-                            toUploadNames.add(uploadFileName(doc));
-                            mediaId = -(long) toUploadNames.size(); // заглушка для плана
-                        } else {
-                            mediaId = uploadMedia(doc, d.name());
-                            uploaded++;
-                        }
+                    long mediaId;
+                    if (dryRun) {
+                        toUploadNames.add(uploadFileName(doc));
+                        mediaId = -(long) toUploadNames.size(); // заглушка для плана
+                    } else {
+                        mediaId = uploadMedia(doc, d.name());
+                        uploaded++;
                     }
                     mediaBySha.put(doc.sha256(), mediaId);
                 }
             }
         }
 
-        // 4. Тело страницы (новой или дополнения к существующей)
-        ObjectNode pageBody = buildPageBody(campaign, toAdd, mediaBySha, existingPage, slug);
+        // 4. Тело страницы: новая страница или дополнение существующей недостающими документами
+        PageMerge merge = buildPageBody(campaign, missing, mediaBySha, existingPage, slug);
         ObjectNode campaignBody = existingCampaign == null ? buildCampaignBody(campaign) : null;
-        int docsAdded = toAdd.stream().mapToInt(PlannedBlock::documentCount).sum();
+        int docsAdded = missing.stream().mapToInt(PlannedBlock::documentCount).sum();
+        String summary = "новых разделов: " + merge.newBlocks() + ", дополнено разделов: " + merge.extendedBlocks()
+                + ", документов добавлено: " + docsAdded + ", уже было: " + present.size();
 
         if (dryRun) {
-            Path plan = writeDryRun(campaign, slug, existingCampaign, existingPage, pageBody, campaignBody, toUploadNames);
+            Path plan = writeDryRun(campaign, slug, existingCampaign, existingPage, merge.body(), campaignBody, toUploadNames);
             return new Result(campaign.title(), Outcome.DRY_RUN,
                     (existingCampaign == null ? "кампания будет создана" : "кампания найдена (id " + campaignId + ")")
-                            + (existingPage == null ? ", страница будет создана" + foreignPageNote
+                            + (existingPage == null ? ", страница будет создана" + own.note()
                             : ", страница будет дополнена (id " + pageId + ")")
-                            + ", новых файлов: " + toUploadNames.size() + " → план: " + plan.toAbsolutePath(),
-                    campaignId, pageId, toAdd.size(), docsAdded, 0);
+                            + "; " + summary + ", новых файлов: " + toUploadNames.size() + " → план: " + plan.toAbsolutePath(),
+                    campaignId, pageId, merge.newBlocks(), docsAdded, 0);
         }
 
         JsonNode page = existingPage == null
-                ? api.create(config.pages(), pageBody)
-                : api.update(config.pages(), pageId, pageBody);
+                ? api.create(config.pages(), merge.body())
+                : api.update(config.pages(), pageId, merge.body());
         pageId = page.get("id").asLong();
 
         if (existingCampaign == null) {
             campaignBody.put("page", pageId);
             campaignId = api.create(config.campaigns(), campaignBody).get("id").asLong();
         } else if (!pageId.equals(relationId(existingCampaign.get("page")))) {
-            // Кампания без страницы или с чужой страницей → привязываем её собственную
+            // Кампания без страницы или со ссылкой на общую страницу → привязываем её собственную
             ObjectNode link = mapper.createObjectNode();
             link.put("page", pageId);
             api.update(config.campaigns(), campaignId, link);
         }
 
-        // 5. Отмечаем перенесённое в реестре
-        for (PlannedBlock b : toAdd) {
+        // 5. Отмечаем в реестре и добавленное, и то, что уже было на странице
+        List<Map.Entry<PlannedDoc, String>> done = new ArrayList<>(present);
+        for (PlannedBlock b : missing) {
             for (PlannedGroup g : b.groups()) {
-                for (PlannedDoc d : g.documents()) {
-                    registry.updatePlacementCmsStatus(d.source().placement().id(), CmsStatus.UPLOADED,
-                            "pages/" + pageId + "#" + b.tab().anchor());
-                }
+                g.documents().forEach(d -> done.add(Map.entry(d, b.tab().anchor())));
             }
         }
-        registry.save();
+        markUploaded(done, pageId);
 
         return new Result(campaign.title(), existingPage == null && existingCampaign == null ? Outcome.CREATED : Outcome.UPDATED,
-                "блоков: " + toAdd.size() + ", документов: " + docsAdded + ", загружено файлов: " + uploaded
-                        + (foreignPageNote.isEmpty() ? "" : ", создана своя страница" + foreignPageNote),
-                campaignId, pageId, toAdd.size(), docsAdded, uploaded);
+                summary + ", загружено файлов: " + uploaded
+                        + (own.note().isEmpty() ? "" : ", создана своя страница" + own.note()),
+                campaignId, pageId, merge.newBlocks(), docsAdded, uploaded);
+    }
+
+    private void markUploaded(List<Map.Entry<PlannedDoc, String>> docs, Long pageId) throws IOException {
+        for (Map.Entry<PlannedDoc, String> e : docs) {
+            registry.updatePlacementCmsStatus(e.getKey().source().placement().id(), CmsStatus.UPLOADED,
+                    "pages/" + pageId + "#" + e.getValue());
+        }
+        registry.saveIfDirty();
+    }
+
+    private static boolean isOnPage(Set<String> blockKeys, PlannedDoc d, Map<String, Long> mediaBySha) {
+        Long mediaId = mediaBySha.get(d.source().document().sha256());
+        return (mediaId != null && blockKeys.contains("id:" + mediaId)) || blockKeys.contains("name:" + compareName(d.name()));
+    }
+
+    /** Ключи документов страницы по якорям разделов: «id:<медиафайл>» и «name:<название>». */
+    private static Map<String, Set<String>> pageDocKeys(JsonNode page) {
+        Map<String, Set<String>> keysByAnchor = new LinkedHashMap<>();
+        if (page != null) {
+            for (JsonNode block : page.path("layout")) {
+                Set<String> keys = keysByAnchor.computeIfAbsent(block.path("anchor").asText(""), k -> new HashSet<>());
+                collectDocKeys(block.path("documents"), keys);
+                block.path("groups").forEach(g -> collectDocKeys(g.path("documents"), keys));
+            }
+        }
+        return keysByAnchor;
+    }
+
+    private String pageSlug(PlannedCampaign campaign) {
+        return Slugify.slugify(campaign.title()) + "-" + campaign.dates().start().getYear();
+    }
+
+    /** Найденная собственная страница кампании (или {@code null}) и пояснение, если ссылка вела на общую страницу. */
+    private record OwnPage(JsonNode page, String note) {
+    }
+
+    /**
+     * Находит собственную страницу кампании. Страница не считается своей, если её заголовок — не название выборов
+     * (например, «Общая информация» из «О комиссии») или если на неё ссылаются другие кампании (общая страница).
+     * В этих случаях для кампании будет создана новая страница.
+     */
+    private OwnPage findOwnPage(PlannedCampaign campaign, JsonNode existingCampaign, String slug) throws IOException {
+        Long campaignId = existingCampaign == null ? null : existingCampaign.get("id").asLong();
+        Long linked = existingCampaign == null ? null : relationId(existingCampaign.get("page"));
+        String note = "";
+        if (linked != null) {
+            JsonNode page = api.findById(config.pages(), linked, 0, true);
+            String reason = page == null ? "страница не найдена"
+                    : !isCampaignPage(page, campaign.title()) ? "страница «" + page.path("title").asText() + "»"
+                    : isSharedPage(linked, campaignId) ? "общая страница нескольких кампаний «" + page.path("title").asText() + "»"
+                    : null;
+            if (reason == null) {
+                return new OwnPage(page, "");
+            }
+            note = " (вместо ссылки на " + reason + ", id " + linked + ")";
+        }
+        // Страница могла остаться от прошлого (прерванного) запуска — ищем по нашему слагу
+        List<JsonNode> bySlug = api.find(config.pages(), Map.of("where[slug][equals]", slug), 1, 0, true);
+        if (!bySlug.isEmpty()) {
+            long id = bySlug.getFirst().get("id").asLong();
+            if (isCampaignPage(bySlug.getFirst(), campaign.title()) && !isSharedPage(id, campaignId)) {
+                return new OwnPage(api.findById(config.pages(), id, 0, true), note);
+            }
+        }
+        return new OwnPage(null, note);
+    }
+
+    /** На страницу ссылается какая-то другая кампания. */
+    private boolean isSharedPage(long pageId, Long campaignId) throws IOException {
+        for (JsonNode c : api.find(config.campaigns(), Map.of("where[page][equals]", String.valueOf(pageId)), 50, 0, false)) {
+            if (campaignId == null || c.path("id").asLong() != campaignId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ сверка реестра с CMS
@@ -377,18 +466,12 @@ public class CmsUploader {
         }
         PlannedCampaign campaign = planCampaign(placements);
         try {
-            JsonNode page = findOwnPage(campaign);
-            String note = page == null ? "страница кампании в CMS не найдена" : "";
+            OwnPage own = findOwnPage(campaign, findCampaign(campaign), pageSlug(campaign));
+            JsonNode page = own.page();
+            String note = page == null ? "собственная страница кампании в CMS не найдена" + own.note() : "";
             Long pageId = page == null ? null : page.path("id").asLong();
 
-            Map<String, Set<String>> keysByAnchor = new LinkedHashMap<>();
-            if (page != null) {
-                for (JsonNode block : page.path("layout")) {
-                    Set<String> keys = keysByAnchor.computeIfAbsent(block.path("anchor").asText(""), k -> new HashSet<>());
-                    collectDocKeys(block.path("documents"), keys);
-                    block.path("groups").forEach(g -> collectDocKeys(g.path("documents"), keys));
-                }
-            }
+            Map<String, Set<String>> keysByAnchor = pageDocKeys(page);
 
             int inCms = 0;
             int pending = 0;
@@ -434,26 +517,6 @@ public class CmsUploader {
         }
     }
 
-    /**
-     * Находит собственную страницу кампании: привязанную к кампании или созданную ранее по нашему слагу.
-     */
-    private JsonNode findOwnPage(PlannedCampaign campaign) throws IOException {
-        JsonNode existingCampaign = findCampaign(campaign);
-        Long linked = existingCampaign == null ? null : relationId(existingCampaign.get("page"));
-        if (linked != null) {
-            JsonNode page = api.findById(config.pages(), linked, 0, true);
-            if (page != null && isCampaignPage(page, campaign.title())) {
-                return page;
-            }
-        }
-        String slug = Slugify.slugify(campaign.title()) + "-" + campaign.dates().start().getYear();
-        List<JsonNode> bySlug = api.find(config.pages(), Map.of("where[slug][equals]", slug), 1, 0, true);
-        if (!bySlug.isEmpty() && isCampaignPage(bySlug.getFirst(), campaign.title())) {
-            return api.findById(config.pages(), bySlug.getFirst().path("id").asLong(), 0, true);
-        }
-        return null;
-    }
-
     private static void collectDocKeys(JsonNode docs, Set<String> keys) {
         for (JsonNode d : docs) {
             Long id = relationId(d.get("file"));
@@ -480,8 +543,17 @@ public class CmsUploader {
 
     // ------------------------------------------------------------------ тела запросов
 
-    ObjectNode buildPageBody(PlannedCampaign campaign, List<PlannedBlock> toAdd, Map<String, Long> mediaBySha,
-                             JsonNode existingPage, String slug) {
+    /** Тело запроса страницы и сколько разделов добавлено/дополнено. */
+    record PageMerge(ObjectNode body, int newBlocks, int extendedBlocks) {
+    }
+
+    /**
+     * Строит тело страницы. Для новой страницы — заголовок, навигация и блоки документов (без шапки и прочих блоков).
+     * Для существующей — всё, что на ней есть, плюс недостающие документы: в существующий раздел дописываются
+     * в группу с тем же названием (или новой группой), отсутствующие разделы добавляются в конец.
+     */
+    PageMerge buildPageBody(PlannedCampaign campaign, List<PlannedBlock> missing, Map<String, Long> mediaBySha,
+                            JsonNode existingPage, String slug) {
         ObjectNode body = mapper.createObjectNode();
         ArrayNode nav = body.putArray("anchorNav");
         ArrayNode layout = body.putArray("layout");
@@ -496,23 +568,72 @@ public class CmsUploader {
             body.put("slug", slug);
             body.put("generateSlug", false);
         } else {
-            // Сохраняем всё, что уже есть на странице, и дописываем новое в конец
             existingPage.path("anchorNav").forEach(n -> nav.add(n.deepCopy()));
             existingPage.path("layout").forEach(b -> layout.add(b.deepCopy()));
         }
 
         Set<String> navAnchors = new HashSet<>();
         nav.forEach(n -> navAnchors.add(n.path("anchor").asText()));
-        for (PlannedBlock b : toAdd) {
+        int newBlocks = 0;
+        int extended = 0;
+        for (PlannedBlock b : missing) {
             if (navAnchors.add(b.tab().anchor())) {
                 ObjectNode item = nav.addObject();
                 item.put("anchor", b.tab().anchor());
                 item.put("label", b.tab().label());
             }
-            layout.add(buildBlock(b, mediaBySha));
+            ObjectNode existingBlock = null;
+            for (JsonNode blk : layout) {
+                if (BLOCK_TYPE.equals(blk.path("blockType").asText()) && b.tab().anchor().equals(blk.path("anchor").asText())) {
+                    existingBlock = (ObjectNode) blk;
+                    break;
+                }
+            }
+            if (existingBlock == null) {
+                layout.add(buildBlock(b, mediaBySha));
+                newBlocks++;
+            } else {
+                appendToBlock(existingBlock, b, mediaBySha);
+                extended++;
+            }
         }
         body.put("_status", config.publish() ? "published" : "draft");
-        return body;
+        return new PageMerge(body, newBlocks, extended);
+    }
+
+    /** Дописывает недостающие документы в существующий раздел, не меняя того, что уже заведено. */
+    private void appendToBlock(ObjectNode block, PlannedBlock b, Map<String, Long> mediaBySha) {
+        if (!"groups".equals(block.path("layout").asText("groups"))) {
+            // Раздел «Без групп» — документы идут общим списком
+            ArrayNode docs = block.has("documents") && block.get("documents").isArray()
+                    ? (ArrayNode) block.get("documents") : block.putArray("documents");
+            b.groups().forEach(g -> g.documents().forEach(d -> addDoc(docs, d, mediaBySha)));
+            return;
+        }
+        ArrayNode groups = block.has("groups") && block.get("groups").isArray()
+                ? (ArrayNode) block.get("groups") : block.putArray("groups");
+        for (PlannedGroup g : b.groups()) {
+            ObjectNode target = null;
+            for (JsonNode existing : groups) {
+                if (compareName(existing.path("title").asText()).equals(compareName(g.title()))) {
+                    target = (ObjectNode) existing;
+                    break;
+                }
+            }
+            if (target == null) {
+                target = groups.addObject();
+                target.put("title", g.title());
+            }
+            ArrayNode docs = target.has("documents") && target.get("documents").isArray()
+                    ? (ArrayNode) target.get("documents") : target.putArray("documents");
+            g.documents().forEach(d -> addDoc(docs, d, mediaBySha));
+        }
+    }
+
+    private static void addDoc(ArrayNode docs, PlannedDoc d, Map<String, Long> mediaBySha) {
+        ObjectNode doc = docs.addObject();
+        doc.put("name", d.name());
+        doc.put("file", mediaBySha.get(d.source().document().sha256()));
     }
 
     private ObjectNode buildBlock(PlannedBlock b, Map<String, Long> mediaBySha) {
