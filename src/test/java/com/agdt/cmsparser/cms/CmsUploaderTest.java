@@ -1,0 +1,242 @@
+package com.agdt.cmsparser.cms;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.agdt.cmsparser.CmsStatus;
+import com.agdt.cmsparser.DocumentRecord;
+import com.agdt.cmsparser.FileDownloader;
+import com.agdt.cmsparser.Placement;
+import com.agdt.cmsparser.RegistryStore;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class CmsUploaderTest {
+
+    private static final String E = "https://www.rec.gov.by/ru/election-schedule-ru/view/pp5-sozyva-ru";
+    private static final String TITLE = "Выборы депутатов Палаты представителей Национального собрания Республики Беларусь пятого созыва";
+
+    @TempDir
+    Path project;
+
+    private RegistryStore registry;
+    private FileDownloader files;
+    private FakeCms cms;
+    private CmsConfig config;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        registry = new RegistryStore(project.resolve("registry.json"));
+        files = new FileDownloader(project.resolve("downloads"), registry);
+        cms = new FakeCms();
+        config = CmsConfig.load(null);
+
+        cms.insert("event-types", "{\"name\":\"Выборы депутатов Палаты представителей Национального собрания Республики Беларусь\"}");
+        cms.insert("event-types", "{\"name\":\"Выборы Президента Республики Беларусь\"}");
+
+        int order = 0;
+        addDoc("soob1.pdf", "Общая информация", "Сообщения", "", "Сообщение о выдвижении", order++);
+        addDoc("soob2.pdf", "Общая информация", "Сообщения", "", "СООБЩЕНИЕ ЦЕНТРАЛЬНОЙ КОМИССИИ ОБ ИТОГАХ ВЫБОРОВ", order++);
+        addDoc("pres.ppt", "Общая информация", "Презентация", "Презентация \"Выборы депутатов\"", "Презентация", order++);
+        addDoc("post9.pdf", "Постановления. Пособия", "Постановления Центральной комиссии", "", "Постановление № 9", order++);
+        addDoc("oik1.pdf", "Избирательные комиссии. Участки", "Сведения об окружных комиссиях", "", "СВЕДЕНИЯ о составе", order++);
+        // Тот же файл ещё и во вкладке «Итоги»
+        registry.addPlacementByUrl("https://x/soob2.pdf", place("https://x/soob2.pdf", "Итоги", "Итоги выборов", "", "Итоги", order));
+        registry.save();
+    }
+
+    @Test
+    void createsMediaPageAndCampaignAndMarksRegistry() throws Exception {
+        CmsUploader.Result r = uploader(cms).upload(E, false);
+
+        assertEquals(CmsUploader.Outcome.CREATED, r.outcome(), r.message());
+        assertEquals(5, cms.all("media").size(), "файл, опубликованный в двух местах, загружается один раз");
+        assertTrue(cms.all("media").stream().allMatch(m -> m.path("folder").asLong() == 16));
+
+        JsonNode page = cms.all("pages").getFirst();
+        assertEquals("published", page.path("_status").asText());
+        assertEquals(TITLE + "", page.path("title").asText());
+        assertEquals(List.of("general-info", "resolutions", "election-commissions", "results"), anchors(page.path("anchorNav")));
+        assertEquals("Постановления", page.path("anchorNav").get(1).path("label").asText());
+
+        JsonNode general = page.path("layout").get(0);
+        assertEquals("documentList", general.path("blockType").asText());
+        assertEquals("groups", general.path("layout").asText());
+        assertEquals("Общая информация", general.path("subtitle").asText());
+        assertEquals("Сообщения", general.path("groups").get(0).path("title").asText());
+        assertEquals("Сообщение Центральной комиссии об итогах выборов",
+                general.path("groups").get(0).path("documents").get(1).path("name").asText(), "CAPS приведён к обычному регистру");
+        assertEquals("Презентация \"Выборы депутатов\"",
+                general.path("groups").get(1).path("documents").get(0).path("name").asText(), "полное имя из вложенного пункта");
+
+        JsonNode campaign = cms.all("election-campaigns").getFirst();
+        assertEquals("2012-09-23T12:00:00.000Z", campaign.path("date").asText());
+        assertEquals("23 сентября", campaign.path("dateLabel").asText());
+        assertEquals(page.path("id").asLong(), campaign.path("page").asLong());
+        assertEquals(1, campaign.path("type").asLong(), "тип подобран по началу названия");
+
+        assertEquals(0, registry.getPlacements(E, CmsStatus.PENDING).size());
+        assertTrue(registry.getAllDocuments().stream().allMatch(d -> d.cmsMediaId() != null));
+
+        // Повторный запуск ничего не дублирует
+        CmsUploader.Result again = uploader(cms).upload(E, false);
+        assertEquals(CmsUploader.Outcome.SKIPPED, again.outcome());
+        assertEquals(1, cms.all("pages").size());
+        assertEquals(5, cms.all("media").size());
+    }
+
+    @Test
+    void existingPageGetsOnlyMissingBlocksAndExistingMediaIsReused() throws Exception {
+        long mediaId = cms.insert("media", "{\"filename\":\"soob1.pdf\",\"filesize\":9,\"folder\":16}");
+        long pageId = cms.insert("pages", """
+                {"title":"%s","anchorNav":[{"anchor":"general-info","label":"Общая информация"}],
+                 "layout":[{"blockType":"documentList","anchor":"general-info","groups":[{"title":"Вручную","documents":[]}]}],
+                 "_status":"published"}""".formatted(TITLE));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
+
+        CmsUploader.Result r = uploader(cms).upload(E, false);
+
+        assertEquals(CmsUploader.Outcome.UPDATED, r.outcome(), r.message());
+        JsonNode page = cms.byId("pages", pageId);
+        assertEquals(List.of("general-info", "resolutions", "election-commissions", "results"), anchors(page.path("layout")));
+        assertEquals("Вручную", page.path("layout").get(0).path("groups").get(0).path("title").asText(),
+                "блок, заполненный вручную, не трогается");
+        assertEquals(1, cms.all("election-campaigns").size(), "дубль кампании не создан");
+        assertEquals(1, cms.all("pages").size());
+        // soob1 только в «Общей информации», которая уже есть → его не грузим; soob2 нужен для «Итогов»
+        assertTrue(cms.all("media").stream().noneMatch(m -> m.path("id").asLong() != mediaId
+                && m.path("filename").asText().equals("soob1.pdf")));
+    }
+
+    @Test
+    void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
+        CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
+                project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
+
+        CmsUploader.Result r = offline.upload(E, true);
+
+        assertEquals(CmsUploader.Outcome.DRY_RUN, r.outcome(), r.message());
+        try (var list = Files.list(project.resolve("dry"))) {
+            Path plan = list.findFirst().orElseThrow();
+            JsonNode json = new ObjectMapper().readTree(plan.toFile());
+            assertEquals(5, json.path("mediaToUpload").size());
+            assertEquals(4, json.path("page").path("layout").size());
+        }
+        assertEquals(6, registry.getPlacements(E, CmsStatus.PENDING).size(), "реестр не изменён");
+    }
+
+    // ------------------------------------------------------------------
+
+    private CmsUploader uploader(CmsApi api) {
+        return new CmsUploader(config, api, registry, files, TabMapping.defaults(), project.resolve("dry"),
+                new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
+    }
+
+    private void addDoc(String name, String tab, String item, String sub, String link, int order) throws IOException {
+        String url = "https://x/" + name;
+        byte[] content = (name + "!!").getBytes(StandardCharsets.UTF_8);
+        Path file = Files.createDirectories(project.resolve("downloads/c")).resolve(name);
+        Files.write(file, content);
+        registry.registerNew(DocumentRecord.newDownloaded(place(url, tab, item, sub, link, order),
+                "sha-" + name, content.length, "application/pdf", name, "downloads/c/" + name, Instant.now()));
+    }
+
+    private static Placement place(String url, String tab, String item, String sub, String link, int order) {
+        return new Placement(null, url, "2012", "23 сентября", TITLE, E, tab, item, sub, link, order, CmsStatus.PENDING, null);
+    }
+
+    private static List<String> anchors(JsonNode arr) {
+        List<String> l = new ArrayList<>();
+        arr.forEach(n -> l.add(n.path("anchor").asText()));
+        return l;
+    }
+
+    /** Простая in-memory CMS с семантикой where[поле][equals|greater_than_equal|less_than]. */
+    static final class FakeCms implements CmsApi {
+        private final ObjectMapper mapper = new ObjectMapper();
+        private final Map<String, Map<Long, ObjectNode>> data = new LinkedHashMap<>();
+        private long seq = 0;
+
+        long insert(String collection, String json) throws IOException {
+            ObjectNode n = (ObjectNode) mapper.readTree(json);
+            n.put("id", ++seq);
+            data.computeIfAbsent(collection, k -> new LinkedHashMap<>()).put(seq, n);
+            return seq;
+        }
+
+        List<JsonNode> all(String collection) {
+            return new ArrayList<>(data.getOrDefault(collection, Map.of()).values());
+        }
+
+        JsonNode byId(String collection, long id) {
+            return data.get(collection).get(id);
+        }
+
+        @Override
+        public List<JsonNode> find(String collection, Map<String, String> where, int limit, int depth, boolean draft) {
+            List<JsonNode> res = new ArrayList<>();
+            for (JsonNode n : all(collection)) {
+                boolean ok = true;
+                for (Map.Entry<String, String> e : where.entrySet()) {
+                    String[] parts = e.getKey().replace("where[", "").replace("]", "").split("\\[");
+                    String v = n.path(parts[0]).asText();
+                    ok &= switch (parts[1]) {
+                        case "equals" -> v.equals(e.getValue());
+                        case "greater_than_equal" -> v.compareTo(e.getValue()) >= 0;
+                        case "less_than" -> v.compareTo(e.getValue()) < 0;
+                        default -> throw new IllegalArgumentException(parts[1]);
+                    };
+                }
+                if (ok) {
+                    res.add(n.deepCopy());
+                }
+            }
+            return res.subList(0, Math.min(limit, res.size()));
+        }
+
+        @Override
+        public JsonNode findById(String collection, long id, int depth, boolean draft) {
+            ObjectNode n = data.getOrDefault(collection, Map.of()).get(id);
+            return n == null ? null : n.deepCopy();
+        }
+
+        @Override
+        public JsonNode create(String collection, ObjectNode body) throws IOException {
+            long id = insert(collection, mapper.writeValueAsString(body));
+            return byId(collection, id);
+        }
+
+        @Override
+        public JsonNode update(String collection, long id, ObjectNode body) {
+            ObjectNode n = data.get(collection).get(id);
+            n.setAll(body);
+            return n;
+        }
+
+        @Override
+        public JsonNode upload(String collection, Path file, String fileName, String mimeType, ObjectNode d) throws IOException {
+            ObjectNode n = d.deepCopy();
+            n.put("filename", fileName);
+            n.put("filesize", Files.size(file));
+            return create(collection, n);
+        }
+    }
+}

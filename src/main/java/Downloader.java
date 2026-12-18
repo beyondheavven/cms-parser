@@ -3,6 +3,11 @@ import com.agdt.cmsparser.ConsoleApp;
 import com.agdt.cmsparser.FileDownloader;
 import com.agdt.cmsparser.RecGovScraper;
 import com.agdt.cmsparser.RegistryStore;
+import com.agdt.cmsparser.cms.CmsMenu;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -18,7 +23,9 @@ import java.util.logging.Logger;
  *     <li>{@code --all} — скачать документы по всем кампаниям;</li>
  *     <li>{@code --limit=N} — только по первым N кампаниям;</li>
  *     <li>{@code --export} — выгрузить ожидающие загрузки в CMS документы в CSV ({@code cms-export/});</li>
- *     <li>{@code --verify} — проверить целостность скачанных файлов (код выхода 1, если есть проблемы).</li>
+ *     <li>{@code --verify} — проверить целостность скачанных файлов (код выхода 1, если есть проблемы);</li>
+ *     <li>{@code --cms-upload [--dry-run | --offline] [--election=часть-адреса]} — перенести кампании в CMS
+ *     ({@code --dry-run} — план с проверкой CMS без изменений, {@code --offline} — план без обращения к CMS).</li>
  * </ul>
  */
 public class Downloader {
@@ -56,6 +63,17 @@ public class Downloader {
         FileDownloader fileDownloader = new FileDownloader(DOWNLOAD_DIR, registry);
         CmsManifest cmsManifest = new CmsManifest(registry, CMS_EXPORT_DIR);
         ConsoleApp app = new ConsoleApp(TARGET_URL, registry, scraper, fileDownloader, cmsManifest);
+        CmsMenu cmsMenu = new CmsMenu(registry, fileDownloader, Paths.get("").toAbsolutePath());
+        app.setCmsMenu(cmsMenu);
+
+        if (hasFlag(args, "--cms-upload")) {
+            CmsMenu.Mode mode = hasFlag(args, "--offline") ? CmsMenu.Mode.OFFLINE_DRY_RUN
+                    : hasFlag(args, "--dry-run") ? CmsMenu.Mode.DRY_RUN
+                    : CmsMenu.Mode.UPLOAD;
+            BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            cmsMenu.runCli(flagValue(args, "--election="), mode, in, System.out);
+            return;
+        }
 
         if (hasFlag(args, "--export")) {
             app.exportPending(null, "pending");
@@ -94,6 +112,21 @@ public class Downloader {
             }
         }
         return false;
+    }
+
+    /**
+     * Возвращает значение флага вида {@code --name=value} или {@code null}.
+     */
+    private static String flagValue(String[] args, String prefix) {
+        if (args == null) {
+            return null;
+        }
+        for (String arg : args) {
+            if (arg.startsWith(prefix)) {
+                return arg.substring(prefix.length());
+            }
+        }
+        return null;
     }
 
     /**

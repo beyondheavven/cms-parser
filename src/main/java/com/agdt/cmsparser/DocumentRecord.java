@@ -16,6 +16,8 @@ import java.util.List;
  * <p>{@code cmsStatus} верхнего уровня — сводный статус по всем размещениям:
  * {@code UPLOADED}, если заведены все; {@code FAILED}, если хотя бы одно с ошибкой; иначе {@code PENDING}.
  * {@code cmsId} верхнего уровня повторяет ID первого размещения.
+ *
+ * <p>{@code cmsMediaId} — ID медиафайла в CMS: файл загружается один раз и переиспользуется во всех размещениях.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record DocumentRecord(
@@ -36,7 +38,8 @@ public record DocumentRecord(
         CmsStatus cmsStatus,
         String cmsId,
         List<String> aliasUrls,
-        List<Placement> placements
+        List<Placement> placements,
+        Long cmsMediaId
 ) {
     /**
      * Нормализует коллекции и мигрирует старые записи без {@code placements}:
@@ -47,7 +50,7 @@ public record DocumentRecord(
         if (placements == null || placements.isEmpty()) {
             placements = List.of(new Placement(
                     null, url, electionYear, electionDate, electionTitle, electionUrl,
-                    sectionTab, itemTitle, linkText,
+                    sectionTab, itemTitle, "", linkText, 0,
                     cmsStatus == null ? CmsStatus.PENDING : cmsStatus, cmsId
             ));
         } else {
@@ -73,7 +76,7 @@ public record DocumentRecord(
                 first.url(), sha256, sizeBytes, contentType, fileName, localPath,
                 first.electionYear(), first.electionDate(), first.electionTitle(), first.electionUrl(),
                 first.sectionTab(), first.itemTitle(), first.linkText(),
-                downloadedAt, CmsStatus.PENDING, null, List.of(), List.of(first)
+                downloadedAt, CmsStatus.PENDING, null, List.of(), List.of(first), null
         );
     }
 
@@ -146,12 +149,31 @@ public record DocumentRecord(
         return allUploaded ? CmsStatus.UPLOADED : CmsStatus.PENDING;
     }
 
+    /**
+     * Возвращает копию с полностью заменённым списком размещений (не пустым).
+     */
+    public DocumentRecord withPlacements(List<Placement> newPlacements) {
+        return copy(aliasUrls, newPlacements);
+    }
+
+    /**
+     * Возвращает копию с ID медиафайла в CMS.
+     */
+    public DocumentRecord withCmsMediaId(Long newMediaId) {
+        return new DocumentRecord(
+                url, sha256, sizeBytes, contentType, fileName, localPath,
+                electionYear, electionDate, electionTitle, electionUrl,
+                sectionTab, itemTitle, linkText, downloadedAt,
+                cmsStatus, cmsId, aliasUrls, placements, newMediaId
+        );
+    }
+
     private DocumentRecord copy(List<String> newAliases, List<Placement> newPlacements) {
         return new DocumentRecord(
                 url, sha256, sizeBytes, contentType, fileName, localPath,
                 electionYear, electionDate, electionTitle, electionUrl,
                 sectionTab, itemTitle, linkText, downloadedAt,
-                cmsStatus, cmsId, newAliases, newPlacements
+                cmsStatus, cmsId, newAliases, newPlacements, cmsMediaId
         );
     }
 }

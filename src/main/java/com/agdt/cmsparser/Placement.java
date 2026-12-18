@@ -20,8 +20,10 @@ import java.util.HexFormat;
  * @param electionTitle оригинальное название кампании
  * @param electionUrl   ссылка на страницу кампании
  * @param sectionTab    вкладка (раздел) на странице кампании
- * @param itemTitle     заголовок пункта внутри вкладки
+ * @param itemTitle     заголовок пункта верхнего уровня внутри вкладки (группа в CMS)
+ * @param subItemTitle  заголовок вложенного пункта, если ссылка лежит во вложенном пункте, иначе пусто
  * @param linkText      оригинальный текст ссылки на документ (название документа на сайте)
+ * @param order         порядковый номер ссылки на странице кампании (для сохранения порядка в CMS)
  * @param cmsStatus     статус заведения этого размещения в CMS
  * @param cmsId         ID или ссылка на карточку в CMS
  */
@@ -35,7 +37,9 @@ public record Placement(
         String electionUrl,
         String sectionTab,
         String itemTitle,
+        String subItemTitle,
         String linkText,
+        int order,
         CmsStatus cmsStatus,
         String cmsId
 ) {
@@ -45,6 +49,9 @@ public record Placement(
     public Placement {
         if (cmsStatus == null) {
             cmsStatus = CmsStatus.PENDING;
+        }
+        if (subItemTitle == null) {
+            subItemTitle = "";
         }
         if (id == null || id.isBlank()) {
             id = computeId(electionUrl, sectionTab, itemTitle, url);
@@ -65,7 +72,7 @@ public record Placement(
             String linkText
     ) {
         return new Placement(null, url, electionYear, electionDate, electionTitle, electionUrl,
-                sectionTab, itemTitle, linkText, CmsStatus.PENDING, null);
+                sectionTab, itemTitle, "", linkText, 0, CmsStatus.PENDING, null);
     }
 
     /**
@@ -73,7 +80,8 @@ public record Placement(
      */
     public static Placement from(RecGovScraper.DiscoveredDocument doc) {
         RecGovScraper.ElectionInfo e = doc.election();
-        return of(doc.url(), e.year(), e.date(), e.title(), e.url(), doc.sectionTab(), doc.itemTitle(), doc.linkText());
+        return new Placement(null, doc.url(), e.year(), e.date(), e.title(), e.url(), doc.sectionTab(),
+                doc.itemTitle(), doc.subItemTitle(), doc.linkText(), 0, CmsStatus.PENDING, null);
     }
 
     /**
@@ -89,7 +97,25 @@ public record Placement(
      */
     public Placement withCmsStatus(CmsStatus newStatus, String newCmsId) {
         return new Placement(id, url, electionYear, electionDate, electionTitle, electionUrl,
-                sectionTab, itemTitle, linkText, newStatus, newCmsId);
+                sectionTab, itemTitle, subItemTitle, linkText, order, newStatus, newCmsId);
+    }
+
+    /**
+     * Возвращает копию с порядковым номером на странице.
+     */
+    public Placement withOrder(int newOrder) {
+        return new Placement(id, url, electionYear, electionDate, electionTitle, electionUrl,
+                sectionTab, itemTitle, subItemTitle, linkText, newOrder, cmsStatus, cmsId);
+    }
+
+    /**
+     * Возвращает копию с актуальными данными со страницы (заголовки, текст ссылки, порядок),
+     * сохраняя статус и ID в CMS.
+     */
+    public Placement refreshedFrom(Placement fresh) {
+        return new Placement(id, fresh.url, fresh.electionYear, fresh.electionDate, fresh.electionTitle,
+                fresh.electionUrl, fresh.sectionTab, fresh.itemTitle, fresh.subItemTitle, fresh.linkText,
+                fresh.order, cmsStatus, cmsId);
     }
 
     /**

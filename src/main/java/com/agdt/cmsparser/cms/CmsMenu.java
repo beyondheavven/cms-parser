@@ -1,0 +1,175 @@
+package com.agdt.cmsparser.cms;
+
+import com.agdt.cmsparser.ConsoleApp;
+import com.agdt.cmsparser.FileDownloader;
+import com.agdt.cmsparser.RegistryStore;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Запуск переноса кампаний в CMS: из меню консольного приложения и из командной строки.
+ */
+public class CmsMenu {
+
+    /** Режим запуска. */
+    public enum Mode {
+        /** План без обращения к CMS (ничего не читается и не пишется). */
+        OFFLINE_DRY_RUN,
+        /** План с проверкой, что уже есть в CMS (только чтение). */
+        DRY_RUN,
+        /** Реальный перенос. */
+        UPLOAD
+    }
+
+    private final RegistryStore registry;
+    private final FileDownloader files;
+    private final Path projectDir;
+
+    public CmsMenu(RegistryStore registry, FileDownloader files, Path projectDir) {
+        this.registry = registry;
+        this.files = files;
+        this.projectDir = projectDir;
+    }
+
+    /**
+     * Интерактивный выбор кампаний и режима.
+     */
+    public void runInteractive(BufferedReader in, PrintStream out) throws IOException {
+        List<RegistryStore.ElectionSummary> summaries = registry.getElectionSummaries();
+        if (summaries.isEmpty()) {
+            out.println("\nРеестр пуст — сначала скачайте документы.");
+            return;
+        }
+        out.println("\n--- Перенос в CMS: кампании из реестра ---");
+        for (int i = 0; i < summaries.size(); i++) {
+            RegistryStore.ElectionSummary s = summaries.get(i);
+            out.printf("%2d. [%s] %s — мест: %d (в CMS: %d, ждут: %d)%n", i + 1, s.electionYear(), s.electionTitle(),
+                    s.totalDocs(), s.uploadedCount(), s.pendingCount() + s.failedCount());
+        }
+        String sel = prompt(in, out, "\nНомера кампаний (например 5 или 1,3,8-10; all — все; Enter — отмена): ");
+        if (sel == null || sel.isBlank()) {
+            return;
+        }
+        List<Integer> idx = "all".equalsIgnoreCase(sel.trim())
+                ? rangeAll(summaries.size())
+                : ConsoleApp.parseIndexSelection(sel, summaries.size());
+        if (idx.isEmpty()) {
+            out.println("Не распознано ни одного номера.");
+            return;
+        }
+        out.println("Режим:");
+        out.println("  1. Пробный без CMS — только план в JSON (ничего не отправляется)");
+        out.println("  2. Пробный с проверкой CMS — вход, поиск существующих записей, план в JSON (ничего не меняется)");
+        out.println("  3. Перенести в CMS");
+        String m = prompt(in, out, "Выбор: ");
+        Mode mode = switch (m == null ? "" : m.trim()) {
+            case "1" -> Mode.OFFLINE_DRY_RUN;
+            case "2" -> Mode.DRY_RUN;
+            case "3" -> Mode.UPLOAD;
+            default -> null;
+        };
+        if (mode == null) {
+            out.println("Отменено.");
+            return;
+        }
+        List<String> urls = new ArrayList<>();
+        idx.forEach(i -> urls.add(summaries.get(i).electionUrl()));
+        run(urls, mode, in, out, true);
+    }
+
+    /**
+     * Запуск из командной строки: {@code --cms-upload [--dry-run|--offline] [--election=часть-url]}.
+     */
+    public void runCli(String electionFilter, Mode mode, BufferedReader in, PrintStream out) throws IOException {
+        List<String> urls = new ArrayList<>();
+        for (RegistryStore.ElectionSummary s : registry.getElectionSummaries()) {
+            if (electionFilter == null || s.electionUrl().toLowerCase(Locale.ROOT).contains(electionFilter.toLowerCase(Locale.ROOT))) {
+                urls.add(s.electionUrl());
+            }
+        }
+        if (urls.isEmpty()) {
+            out.println("Нет кампаний для переноса" + (electionFilter == null ? "" : " по фильтру «" + electionFilter + "»"));
+            return;
+        }
+        run(urls, mode, in, out, false);
+    }
+
+    private void run(List<String> electionUrls, Mode mode, BufferedReader in, PrintStream out, boolean confirm)
+            throws IOException {
+        CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));
+        TabMapping tabs = TabMapping.load(projectDir.resolve("cms-tabs.txt"));
+        PayloadClient client = null;
+
+        if (mode != Mode.OFFLINE_DRY_RUN) {
+            out.println("CMS: " + config.baseUrl());
+            client = new PayloadClient(config);
+            String user = CmsCredentials.authenticate(client, in, out);
+            out.println("Вход выполнен: " + user);
+        }
+        if (mode == Mode.UPLOAD && confirm) {
+            String ok = prompt(in, out, String.format(
+                    "Будет изменено в CMS %s кампаний: %d. %s Продолжить? (да/нет): ",
+                    config.baseUrl(), electionUrls.size(),
+                    config.publish() ? "Страницы будут ОПУБЛИКОВАНЫ." : "Страницы останутся черновиками."));
+            if (ok == null || !ok.trim().equalsIgnoreCase("да")) {
+                out.println("Отменено, в CMS ничего не изменено.");
+                return;
+            }
+        }
+
+        CmsUploader uploader = new CmsUploader(config, client, registry, files, tabs,
+                projectDir.resolve("cms-export").resolve("dry-run"), out, LocalDate.now());
+        boolean dry = mode != Mode.UPLOAD;
+        int ok = 0;
+        int failed = 0;
+        int skipped = 0;
+        for (int i = 0; i < electionUrls.size(); i++) {
+            String url = electionUrls.get(i);
+            out.printf("%n[%d/%d] %s%n", i + 1, electionUrls.size(), url);
+            CmsUploader.Result r = uploader.upload(url, dry);
+            switch (r.outcome()) {
+                case FAILED -> {
+                    failed++;
+                    System.err.printf("  [ОШИБКА] %s: %s%n", r.title(), r.message());
+                }
+                case SKIPPED -> {
+                    skipped++;
+                    out.printf("  [ПРОПУЩЕНО] %s: %s%n", r.title(), r.message());
+                }
+                default -> {
+                    ok++;
+                    out.printf("  [%s] %s: %s%n", r.outcome(), r.title(), r.message());
+                    if (r.pageId() != null && !dry) {
+                        out.printf("  Страница: %s/collections/%s/%d%n", config.baseUrl(), config.pages(), r.pageId());
+                    }
+                }
+            }
+        }
+        out.printf("%n=== Перенос в CMS (%s) === успешно: %d, пропущено: %d, ошибок: %d%n",
+                dry ? "пробный режим" : "реальный", ok, skipped, failed);
+        if (dry) {
+            out.println("Планы: " + projectDir.resolve("cms-export").resolve("dry-run").toAbsolutePath());
+        }
+    }
+
+    private static List<Integer> rangeAll(int n) {
+        List<Integer> l = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            l.add(i);
+        }
+        return l;
+    }
+
+    private static String prompt(BufferedReader in, PrintStream out, String text) throws IOException {
+        out.print(text);
+        out.flush();
+        return in.readLine();
+    }
+}

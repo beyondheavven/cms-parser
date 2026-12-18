@@ -32,6 +32,8 @@ public class ConsoleApp {
 
     private List<RecGovScraper.ElectionInfo> cachedElections;
 
+    private com.agdt.cmsparser.cms.CmsMenu cmsMenu;
+
     /**
      * Создаёт консольное приложение со стандартным вводом/выводом.
      */
@@ -75,6 +77,13 @@ public class ConsoleApp {
     }
 
     /**
+     * Подключает пункт меню переноса в CMS.
+     */
+    public void setCmsMenu(com.agdt.cmsparser.cms.CmsMenu cmsMenu) {
+        this.cmsMenu = cmsMenu;
+    }
+
+    /**
      * Запускает интерактивный цикл консольного меню до выбора пункта «Выход».
      */
     public void runInteractive() throws IOException {
@@ -95,11 +104,18 @@ public class ConsoleApp {
                     case "7" -> importCmsStatusesInteractive();
                     case "8" -> verifyFiles(true);
                     case "9" -> purgeAllInteractive();
+                    case "10" -> {
+                        if (cmsMenu == null) {
+                            out.println("Перенос в CMS не настроен.");
+                        } else {
+                            cmsMenu.runInteractive(in, out);
+                        }
+                    }
                     case "0" -> {
                         out.println("Выход.");
                         return;
                     }
-                    default -> out.println("Неизвестная команда. Введите цифру от 0 до 9.");
+                    default -> out.println("Неизвестная команда. Введите число от 0 до 10.");
                 }
             } catch (Exception e) {
                 System.err.printf("[ERROR] Ошибка выполнения команды: %s%n", e.getMessage());
@@ -135,6 +151,7 @@ public class ConsoleApp {
         out.println("7. Импорт статусов CMS из заполненного CSV");
         out.println("8. Проверить целостность скачанных файлов (и восстановить битые)");
         out.println("9. Удалить ВСЕ скачанные документы и очистить реестр");
+        out.println("10. Перенести кампании в CMS (новый сайт)");
         out.println("0. Выход");
     }
 
@@ -536,6 +553,13 @@ public class ConsoleApp {
                 }
             }
 
+            // Порядок, группы и тексты ссылок берём из только что просканированной страницы
+            List<Placement> fresh = new ArrayList<>(docs.size());
+            for (int d = 0; d < docs.size(); d++) {
+                fresh.add(Placement.from(docs.get(d)).withOrder(d));
+            }
+            registry.syncElectionPlacements(election.url(), fresh);
+
             // Новые размещения копятся в памяти — сохраняем реестр один раз на кампанию
             try {
                 registry.saveIfDirty();
@@ -601,7 +625,7 @@ public class ConsoleApp {
     /**
      * Разбирает одиночный 1-based номер элемента в 0-based индекс или возвращает {@code -1}.
      */
-    static int parseSingleIndex(String raw, int maxSize) {
+    public static int parseSingleIndex(String raw, int maxSize) {
         try {
             int num = Integer.parseInt(raw.trim());
             if (num >= 1 && num <= maxSize) {
@@ -615,7 +639,7 @@ public class ConsoleApp {
     /**
      * Разбирает строку выбора номеров форматов {@code "5"}, {@code "1,3,5"} или {@code "2-6"} в список 0-based индексов.
      */
-    static List<Integer> parseIndexSelection(String raw, int maxSize) {
+    public static List<Integer> parseIndexSelection(String raw, int maxSize) {
         Set<Integer> result = new LinkedHashSet<>();
         if (raw == null || raw.isBlank()) {
             return List.of();

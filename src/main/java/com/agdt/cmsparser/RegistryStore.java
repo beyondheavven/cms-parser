@@ -173,6 +173,84 @@ public class RegistryStore {
     }
 
     /**
+     * Приводит размещения одной кампании в соответствие с только что просканированной страницей:
+     * обновляет заголовки, тексты ссылок и порядок, добавляет новые места и убирает пропавшие со страницы
+     * (только ещё не заведённые в CMS — {@code PENDING}). Статусы и ID в CMS у совпавших мест сохраняются.
+     *
+     * @param electionUrl кампания
+     * @param fresh       места публикации в порядке следования на странице (с заполненным {@code order})
+     * @return сколько документов изменилось
+     */
+    public int syncElectionPlacements(String electionUrl, List<Placement> fresh) {
+        Map<Integer, List<Placement>> freshByDoc = new LinkedHashMap<>();
+        for (Placement p : fresh) {
+            Integer idx = indexByUrl.get(p.url());
+            if (idx != null) {
+                freshByDoc.computeIfAbsent(idx, k -> new ArrayList<>()).add(p);
+            }
+        }
+
+        int changed = 0;
+        for (int idx = 0; idx < documents.size(); idx++) {
+            DocumentRecord doc = documents.get(idx);
+            List<Placement> freshForDoc = freshByDoc.getOrDefault(idx, List.of());
+            boolean hasThisElection = doc.placements().stream().anyMatch(p -> electionUrl.equals(p.electionUrl()));
+            if (freshForDoc.isEmpty() && !hasThisElection) {
+                continue;
+            }
+
+            Map<String, Placement> existingHere = new LinkedHashMap<>();
+            List<Placement> result = new ArrayList<>();
+            for (Placement p : doc.placements()) {
+                if (electionUrl.equals(p.electionUrl())) {
+                    existingHere.put(p.id(), p);
+                } else {
+                    result.add(p);
+                }
+            }
+            for (Placement f : freshForDoc) {
+                Placement old = existingHere.remove(f.id());
+                result.add(old == null ? f : old.refreshedFrom(f));
+            }
+            // Пропавшие со страницы места: заведённые в CMS оставляем для истории, остальные убираем
+            existingHere.values().stream()
+                    .filter(p -> p.cmsStatus() != CmsStatus.PENDING)
+                    .forEach(result::add);
+
+            if (result.isEmpty() || result.equals(doc.placements())) {
+                continue;
+            }
+            documents.set(idx, doc.withPlacements(result));
+            changed++;
+        }
+        if (changed > 0) {
+            rebuildIndexes();
+            dirty = true;
+        }
+        return changed;
+    }
+
+    /**
+     * Запоминает ID медиафайла в CMS для файла с указанным SHA-256.
+     */
+    public void setCmsMediaId(String sha256, Long mediaId) {
+        Integer idx = indexBySha256.get(sha256);
+        if (idx != null) {
+            documents.set(idx, documents.get(idx).withCmsMediaId(mediaId));
+            dirty = true;
+        }
+    }
+
+    /**
+     * Возвращает размещения кампании в порядке следования на старом сайте.
+     */
+    public List<PlacedDocument> getElectionPlacementsOrdered(String electionUrl) {
+        List<PlacedDocument> list = new ArrayList<>(getPlacements(electionUrl));
+        list.sort((a, b) -> Integer.compare(a.placement().order(), b.placement().order()));
+        return list;
+    }
+
+    /**
      * Возвращает неизменяемый список всех записей реестра.
      */
     public List<DocumentRecord> getAllDocuments() {
@@ -333,6 +411,14 @@ public class RegistryStore {
         indexByPlacementId.putIfAbsent(placement.id(), idx);
         dirty = true;
         return true;
+    }
+
+    private void rebuildIndexes() {
+        List<DocumentRecord> copy = new ArrayList<>(documents);
+        boolean wasDirty = dirty;
+        resetInMemory();
+        copy.forEach(this::indexRecord);
+        dirty = wasDirty;
     }
 
     private void resetInMemory() {

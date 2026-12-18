@@ -44,6 +44,9 @@ public class RecGovScraper {
     /** Разделитель частей ключа «url | вкладка | пункт» — символ, который не встречается в тексте страниц. */
     private static final char KEY_SEPARATOR = '\u0001';
 
+    private static final String ITEM_BOX = ".event_item_box";
+    private static final String ITEM_TITLE = ".with_hidden_text";
+
     private final Set<String> docExtensions;
 
     /**
@@ -108,7 +111,7 @@ public class RecGovScraper {
         if (mainEl != null) {
             Element mainClone = mainEl.clone();
             mainClone.select("header, footer, nav, .nav-pills, .taxonomy").remove();
-            collectLinksFromContainer(mainClone, election, "Основное", "", discovered, visitedSubpages, true);
+            collectLinksFromContainer(mainClone, null, election, "Основное", "", discovered, visitedSubpages, true);
         }
 
         // 2. Собираем все AJAX-вызовы из вкладок и встроенных скриптов
@@ -173,17 +176,21 @@ public class RecGovScraper {
     /**
      * Извлекает ссылки на документы из HTML-фрагмента, возвращённого AJAX-обработчиком вкладки.
      */
-    private void collectFromAjaxFragment(
+    void collectFromAjaxFragment(
             Document fragment,
             ElectionInfo election,
             String sectionTab,
             Map<String, DiscoveredDocument> discovered,
             Set<String> visitedSubpages
     ) {
-        Elements boxes = fragment.select(".event_item_box");
-        for (Element box : boxes) {
-            String itemTitle = cleanText(box.selectFirst(".with_hidden_text"));
-            collectLinksFromContainer(box, election, sectionTab, itemTitle, discovered, visitedSubpages, true);
+        // Пункты бывают вложенными: «Презентация» → «Презентация "Выборы …"» → ссылка.
+        // Группой считаем пункт верхнего уровня, заголовок вложенного сохраняем отдельно (subItemTitle).
+        for (Element box : fragment.select(ITEM_BOX)) {
+            if (closestItemBox(box.parent()) != null) {
+                continue; // вложенный пункт — его ссылки соберёт пункт верхнего уровня
+            }
+            String itemTitle = ownItemTitle(box);
+            collectLinksFromContainer(box, box, election, sectionTab, itemTitle, discovered, visitedSubpages, true);
         }
 
         // Дополнительно проверяем ссылки внутри .tab-content вне блоков .event_item_box
@@ -191,7 +198,31 @@ public class RecGovScraper {
         if (container == null) {
             container = fragment.body();
         }
-        collectLinksFromContainer(container, election, sectionTab, "", discovered, visitedSubpages, true);
+        collectLinksFromContainer(container, null, election, sectionTab, "", discovered, visitedSubpages, true);
+    }
+
+    /**
+     * Возвращает ближайший к элементу (включая его самого) блок пункта {@code .event_item_box} или {@code null}.
+     */
+    static Element closestItemBox(Element el) {
+        for (Element cur = el; cur != null; cur = cur.parent()) {
+            if (cur.hasClass("event_item_box")) {
+                return cur;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Возвращает заголовок именно этого пункта, а не первого вложенного в него.
+     */
+    static String ownItemTitle(Element box) {
+        for (Element title : box.select(ITEM_TITLE)) {
+            if (closestItemBox(title) == box) {
+                return cleanText(title);
+            }
+        }
+        return "";
     }
 
     /**
@@ -199,6 +230,7 @@ public class RecGovScraper {
      */
     private void collectLinksFromContainer(
             Element container,
+            Element topItemBox,
             ElectionInfo election,
             String sectionTab,
             String itemTitle,
@@ -218,11 +250,14 @@ public class RecGovScraper {
             }
 
             if (UrlUtils.isDocumentUrl(absUrl, docExtensions)) {
+                Element innerBox = topItemBox == null ? null : closestItemBox(link);
+                String subItemTitle = innerBox != null && innerBox != topItemBox ? ownItemTitle(innerBox) : "";
                 addDiscovered(discovered, new DiscoveredDocument(
                         absUrl,
                         election,
                         sectionTab,
                         itemTitle,
+                        subItemTitle,
                         cleanText(link)
                 ));
             } else if (allowSubpageFollow && isFollowableInternalPage(absUrl)
@@ -234,7 +269,7 @@ public class RecGovScraper {
                     Element target = subMain != null ? subMain.clone() : subDoc.body().clone();
                     target.select("header, footer, nav, .taxonomy").remove();
                     String effectiveItemTitle = itemTitle.isEmpty() ? cleanText(link) : itemTitle;
-                    collectLinksFromContainer(target, election, sectionTab, effectiveItemTitle,
+                    collectLinksFromContainer(target, null, election, sectionTab, effectiveItemTitle,
                             discovered, visitedSubpages, false);
                 } catch (IOException e) {
                     System.err.printf("  [WARN] Не удалось прочитать вложенную страницу %s: %s%n", absUrl, e.getMessage());
@@ -327,7 +362,7 @@ public class RecGovScraper {
         throw lastError;
     }
 
-    private static String cleanText(Element el) {
+    static String cleanText(Element el) {
         if (el == null) {
             return "";
         }
@@ -370,8 +405,15 @@ public class RecGovScraper {
             ElectionInfo election,
             String sectionTab,
             String itemTitle,
+            String subItemTitle,
             String linkText
     ) {
+        /**
+         * Создаёт ссылку без вложенного пункта.
+         */
+        public DiscoveredDocument(String url, ElectionInfo election, String sectionTab, String itemTitle, String linkText) {
+            this(url, election, sectionTab, itemTitle, "", linkText);
+        }
     }
 
     /**
