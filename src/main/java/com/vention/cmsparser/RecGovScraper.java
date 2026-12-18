@@ -41,6 +41,9 @@ public class RecGovScraper {
             "css", "js", "woff", "woff2", "ttf", "eot"
     );
 
+    /** Разделитель частей ключа «url | вкладка | пункт» — символ, который не встречается в тексте страниц. */
+    private static final char KEY_SEPARATOR = '\u0001';
+
     private final Set<String> docExtensions;
 
     /**
@@ -92,6 +95,7 @@ public class RecGovScraper {
     /**
      * Собирает все ссылки на документы со страницы конкретных выборов,
      * включая все вкладки {@code getitems(...)} и вложенные страницы на 1 уровень вглубь.
+     * Если один файл опубликован в нескольких вкладках/пунктах, он возвращается для каждого места.
      */
     public List<DiscoveredDocument> discoverDocumentsForElection(ElectionInfo election) throws IOException {
         Document electionDoc = fetchDocument(election.url());
@@ -214,14 +218,16 @@ public class RecGovScraper {
             }
 
             if (UrlUtils.isDocumentUrl(absUrl, docExtensions)) {
-                discovered.putIfAbsent(absUrl, new DiscoveredDocument(
+                addDiscovered(discovered, new DiscoveredDocument(
                         absUrl,
                         election,
                         sectionTab,
                         itemTitle,
                         cleanText(link)
                 ));
-            } else if (allowSubpageFollow && isFollowableInternalPage(absUrl) && visitedSubpages.add(absUrl)) {
+            } else if (allowSubpageFollow && isFollowableInternalPage(absUrl)
+                    // Подстраница, на которую ссылаются из разных вкладок, обходится для каждой вкладки отдельно
+                    && visitedSubpages.add(absUrl + KEY_SEPARATOR + sectionTab)) {
                 try {
                     Document subDoc = fetchDocument(absUrl);
                     Element subMain = subDoc.selectFirst("main");
@@ -235,6 +241,24 @@ public class RecGovScraper {
                 }
             }
         }
+    }
+
+    /**
+     * Добавляет найденную ссылку с учётом места публикации: один и тот же файл, опубликованный
+     * в разных вкладках или пунктах, сохраняется в каждом из них (для CMS это разные карточки).
+     * Повторный проход по контейнеру вкладки без заголовка пункта не создаёт дубль, если ссылка
+     * в этой вкладке уже найдена внутри конкретного пункта.
+     */
+    static void addDiscovered(Map<String, DiscoveredDocument> discovered, DiscoveredDocument doc) {
+        String urlSectionPrefix = doc.url() + KEY_SEPARATOR + doc.sectionTab() + KEY_SEPARATOR;
+        if (doc.itemTitle() == null || doc.itemTitle().isEmpty()) {
+            for (String existingKey : discovered.keySet()) {
+                if (existingKey.startsWith(urlSectionPrefix)) {
+                    return;
+                }
+            }
+        }
+        discovered.putIfAbsent(urlSectionPrefix + (doc.itemTitle() == null ? "" : doc.itemTitle()), doc);
     }
 
     /**

@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,18 +20,20 @@ import java.util.Optional;
 
 /**
  * Управляет загрузкой, индексированием в памяти и атомарным сохранением {@code registry.json}.
- * Поддерживает быструю проверку дубликатов как по URL (включая алиасы), так и по SHA-256 хешу содержимого.
+ * Поддерживает быстрый поиск по URL (включая алиасы), SHA-256 хешу содержимого и ID размещения.
  */
 public class RegistryStore {
 
-    private static final int FORMAT_VERSION = 1;
+    static final int FORMAT_VERSION = 2;
     private static final int MOVE_RETRIES = 5;
 
     private final Path registryPath;
     private final ObjectMapper mapper;
     private final List<DocumentRecord> documents = new ArrayList<>();
-    private final Map<String, Integer> indexByUrl = new LinkedHashMap<>();
-    private final Map<String, Integer> indexBySha256 = new LinkedHashMap<>();
+    private final Map<String, Integer> indexByUrl = new HashMap<>();
+    private final Map<String, Integer> indexBySha256 = new HashMap<>();
+    private final Map<String, Integer> indexByPlacementId = new HashMap<>();
+    private boolean dirty;
 
     /**
      * Создаёт хранилище реестра для указанного пути к JSON-файлу.
@@ -44,13 +47,11 @@ public class RegistryStore {
     }
 
     /**
-     * Загружает существующий {@code registry.json} с диска и строит индексы для поиска дубликатов.
+     * Загружает существующий {@code registry.json} с диска и строит индексы.
+     * Записи старого формата (без {@code placements}) мигрируются автоматически при чтении.
      */
     public void load() throws IOException {
-        documents.clear();
-        indexByUrl.clear();
-        indexBySha256.clear();
-
+        resetInMemory();
         if (!Files.exists(registryPath) || Files.size(registryPath) == 0) {
             return;
         }
@@ -61,6 +62,8 @@ public class RegistryStore {
                 indexRecord(record);
             }
         }
+        // Старый формат будет переписан в новый при первом сохранении
+        dirty = data.version() < FORMAT_VERSION;
     }
 
     /**
@@ -68,6 +71,14 @@ public class RegistryStore {
      */
     public boolean containsUrl(String normalizedUrl) {
         return indexByUrl.containsKey(normalizedUrl);
+    }
+
+    /**
+     * Ищет документ по URL (основному или алиасу).
+     */
+    public Optional<DocumentRecord> findByUrl(String normalizedUrl) {
+        Integer idx = indexByUrl.get(normalizedUrl);
+        return idx == null ? Optional.empty() : Optional.of(documents.get(idx));
     }
 
     /**
@@ -79,10 +90,19 @@ public class RegistryStore {
     }
 
     /**
+     * Ищет документ, которому принадлежит размещение с указанным ID.
+     */
+    public Optional<DocumentRecord> findByPlacementId(String placementId) {
+        Integer idx = indexByPlacementId.get(placementId);
+        return idx == null ? Optional.empty() : Optional.of(documents.get(idx));
+    }
+
+    /**
      * Регистрирует новый документ в памяти и обновляет индексы поиска.
      */
     public void registerNew(DocumentRecord record) {
         indexRecord(record);
+        dirty = true;
     }
 
     /**
@@ -93,9 +113,63 @@ public class RegistryStore {
         if (idx == null) {
             return;
         }
-        DocumentRecord updated = documents.get(idx).withAddedAlias(aliasUrl);
-        documents.set(idx, updated);
-        indexByUrl.putIfAbsent(aliasUrl, idx);
+        DocumentRecord current = documents.get(idx);
+        DocumentRecord updated = current.withAddedAlias(aliasUrl);
+        if (updated != current) {
+            documents.set(idx, updated);
+            indexByUrl.putIfAbsent(aliasUrl, idx);
+            dirty = true;
+        }
+    }
+
+    /**
+     * Добавляет новое место публикации к документу, найденному по URL.
+     *
+     * @return {@code true}, если размещение новое и было добавлено
+     */
+    public boolean addPlacementByUrl(String normalizedUrl, Placement placement) {
+        Integer idx = indexByUrl.get(normalizedUrl);
+        return idx != null && addPlacementAt(idx, placement);
+    }
+
+    /**
+     * Добавляет новое место публикации к документу, найденному по SHA-256.
+     *
+     * @return {@code true}, если размещение новое и было добавлено
+     */
+    public boolean addPlacementBySha256(String sha256, Placement placement) {
+        Integer idx = indexBySha256.get(sha256);
+        return idx != null && addPlacementAt(idx, placement);
+    }
+
+    /**
+     * Обновляет статус CMS одного размещения.
+     *
+     * @return {@code true}, если размещение найдено
+     */
+    public boolean updatePlacementCmsStatus(String placementId, CmsStatus status, String cmsId) {
+        Integer idx = indexByPlacementId.get(placementId);
+        if (idx == null) {
+            return false;
+        }
+        documents.set(idx, documents.get(idx).withPlacementCmsStatus(placementId, status, cmsId));
+        dirty = true;
+        return true;
+    }
+
+    /**
+     * Проставляет статус CMS всем размещениям документа.
+     *
+     * @return {@code true}, если документ найден
+     */
+    public boolean updateCmsStatus(String sha256, CmsStatus status, String cmsId) {
+        Integer idx = indexBySha256.get(sha256);
+        if (idx == null) {
+            return false;
+        }
+        documents.set(idx, documents.get(idx).withCmsStatus(status, cmsId));
+        dirty = true;
+        return true;
     }
 
     /**
@@ -106,7 +180,7 @@ public class RegistryStore {
     }
 
     /**
-     * Возвращает документы со статусом {@link CmsStatus#PENDING}, готовые к отправке в CMS.
+     * Возвращает документы, у которых сводный статус {@link CmsStatus#PENDING}.
      */
     public List<DocumentRecord> getPendingForCms() {
         return documents.stream()
@@ -115,42 +189,93 @@ public class RegistryStore {
     }
 
     /**
-     * Возвращает общее количество уникальных документов в реестре.
+     * Возвращает все размещения (документ + место) с указанными статусами CMS,
+     * опционально только для одной кампании.
+     *
+     * @param electionUrl ссылка на кампанию или {@code null} для всех кампаний
+     * @param statuses    допустимые статусы; пустой массив — любые
+     */
+    public List<PlacedDocument> getPlacements(String electionUrl, CmsStatus... statuses) {
+        List<PlacedDocument> result = new ArrayList<>();
+        for (DocumentRecord doc : documents) {
+            for (Placement p : doc.placements()) {
+                if (electionUrl != null && !electionUrl.equals(p.electionUrl())) {
+                    continue;
+                }
+                if (statuses.length > 0 && !contains(statuses, p.cmsStatus())) {
+                    continue;
+                }
+                result.add(new PlacedDocument(doc, p));
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Возвращает общее количество уникальных файлов в реестре.
      */
     public int size() {
         return documents.size();
     }
 
     /**
-     * Возвращает все документы из реестра, относящиеся к указанной избирательной кампании.
+     * Возвращает общее количество размещений (мест публикации) по всем документам.
      */
-    public List<DocumentRecord> getDocumentsByElectionUrl(String electionUrl) {
-        if (electionUrl == null || electionUrl.isBlank()) {
-            return List.of();
-        }
-        return documents.stream()
-                .filter(d -> electionUrl.equals(d.electionUrl()))
-                .toList();
+    public int placementCount() {
+        return documents.stream().mapToInt(d -> d.placements().size()).sum();
     }
 
     /**
-     * Формирует сводку скачанных документов в разрезе каждой избирательной кампании.
+     * Возвращает все размещения указанной кампании.
+     */
+    public List<PlacedDocument> getDocumentsByElectionUrl(String electionUrl) {
+        if (electionUrl == null || electionUrl.isBlank()) {
+            return List.of();
+        }
+        return getPlacements(electionUrl);
+    }
+
+    /**
+     * Формирует сводку по каждой кампании. Документ, опубликованный в нескольких кампаниях,
+     * учитывается в каждой из них.
      */
     public List<ElectionSummary> getElectionSummaries() {
         Map<String, ElectionSummaryAccumulator> grouped = new LinkedHashMap<>();
         for (DocumentRecord doc : documents) {
-            String key = doc.electionUrl() == null ? "" : doc.electionUrl();
-            ElectionSummaryAccumulator acc = grouped.computeIfAbsent(
-                    key,
-                    k -> new ElectionSummaryAccumulator(
-                            doc.electionYear(), doc.electionDate(), doc.electionTitle(), key
-                    )
-            );
-            acc.add(doc);
+            for (Placement p : doc.placements()) {
+                String key = p.electionUrl() == null ? "" : p.electionUrl();
+                grouped.computeIfAbsent(key, k -> new ElectionSummaryAccumulator(
+                        p.electionYear(), p.electionDate(), p.electionTitle(), key
+                )).add(doc, p);
+            }
         }
         return grouped.values().stream()
                 .map(ElectionSummaryAccumulator::toSummary)
                 .toList();
+    }
+
+    /**
+     * Полностью очищает реестр в памяти. Чтобы изменения попали на диск, нужно вызвать {@link #save()}.
+     */
+    public void clear() {
+        resetInMemory();
+        dirty = true;
+    }
+
+    /**
+     * Есть ли несохранённые изменения.
+     */
+    public boolean isDirty() {
+        return dirty;
+    }
+
+    /**
+     * Сохраняет реестр, только если в нём есть несохранённые изменения.
+     */
+    public void saveIfDirty() throws IOException {
+        if (dirty) {
+            save();
+        }
     }
 
     /**
@@ -166,6 +291,7 @@ public class RegistryStore {
         RegistryFile payload = new RegistryFile(FORMAT_VERSION, Instant.now(), documents);
         mapper.writeValue(tempFile.toFile(), payload);
         moveWithRetry(tempFile, registryPath);
+        dirty = false;
     }
 
     /**
@@ -197,8 +323,28 @@ public class RegistryStore {
         throw lastError;
     }
 
+    private boolean addPlacementAt(int idx, Placement placement) {
+        DocumentRecord current = documents.get(idx);
+        DocumentRecord updated = current.withAddedPlacement(placement);
+        if (updated == current) {
+            return false;
+        }
+        documents.set(idx, updated);
+        indexByPlacementId.putIfAbsent(placement.id(), idx);
+        dirty = true;
+        return true;
+    }
+
+    private void resetInMemory() {
+        documents.clear();
+        indexByUrl.clear();
+        indexBySha256.clear();
+        indexByPlacementId.clear();
+        dirty = false;
+    }
+
     /**
-     * Добавляет запись документа в список и обновляет индексы по URL и SHA-256.
+     * Добавляет запись документа в список и обновляет индексы по URL, SHA-256 и ID размещений.
      */
     private void indexRecord(DocumentRecord record) {
         int idx = documents.size();
@@ -214,10 +360,28 @@ public class RegistryStore {
         if (record.sha256() != null && !record.sha256().isBlank()) {
             indexBySha256.putIfAbsent(record.sha256(), idx);
         }
+        for (Placement p : record.placements()) {
+            indexByPlacementId.putIfAbsent(p.id(), idx);
+        }
+    }
+
+    private static boolean contains(CmsStatus[] statuses, CmsStatus status) {
+        for (CmsStatus s : statuses) {
+            if (s == status) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * Сводная статистика скачанных документов по одной избирательной кампании.
+     * Документ в конкретном месте публикации — то, что заводится в CMS одной карточкой.
+     */
+    public record PlacedDocument(DocumentRecord document, Placement placement) {
+    }
+
+    /**
+     * Сводная статистика по одной избирательной кампании (в размещениях).
      */
     public record ElectionSummary(
             String electionYear,
@@ -253,15 +417,13 @@ public class RegistryStore {
             this.url = url == null ? "" : url;
         }
 
-        void add(DocumentRecord doc) {
+        void add(DocumentRecord doc, Placement placement) {
             totalDocs++;
             totalBytes += doc.sizeBytes();
-            if (doc.cmsStatus() == CmsStatus.UPLOADED) {
-                uploadedCount++;
-            } else if (doc.cmsStatus() == CmsStatus.FAILED) {
-                failedCount++;
-            } else {
-                pendingCount++;
+            switch (placement.cmsStatus()) {
+                case UPLOADED -> uploadedCount++;
+                case FAILED -> failedCount++;
+                default -> pendingCount++;
             }
         }
 

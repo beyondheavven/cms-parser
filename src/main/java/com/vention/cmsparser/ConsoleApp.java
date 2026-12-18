@@ -5,16 +5,20 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
  * Интерактивное консольное меню для просмотра скачанных и доступных выборов,
- * проверки ссылок и запуска выборочного или полного скачивания документов.
+ * запуска выборочного или полного скачивания документов, экспорта/импорта CSV для CMS,
+ * проверки целостности файлов и полной очистки загрузок.
  */
 public class ConsoleApp {
 
@@ -22,6 +26,7 @@ public class ConsoleApp {
     private final RegistryStore registry;
     private final RecGovScraper scraper;
     private final FileDownloader fileDownloader;
+    private final CmsManifest cmsManifest;
     private final BufferedReader in;
     private final PrintStream out;
 
@@ -34,13 +39,15 @@ public class ConsoleApp {
             String targetUrl,
             RegistryStore registry,
             RecGovScraper scraper,
-            FileDownloader fileDownloader
+            FileDownloader fileDownloader,
+            CmsManifest cmsManifest
     ) {
         this(
                 targetUrl,
                 registry,
                 scraper,
                 fileDownloader,
+                cmsManifest,
                 new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
                 System.out
         );
@@ -54,6 +61,7 @@ public class ConsoleApp {
             RegistryStore registry,
             RecGovScraper scraper,
             FileDownloader fileDownloader,
+            CmsManifest cmsManifest,
             BufferedReader in,
             PrintStream out
     ) {
@@ -61,6 +69,7 @@ public class ConsoleApp {
         this.registry = registry;
         this.scraper = scraper;
         this.fileDownloader = fileDownloader;
+        this.cmsManifest = cmsManifest;
         this.in = in;
         this.out = out;
     }
@@ -82,11 +91,15 @@ public class ConsoleApp {
                     case "3" -> downloadSelectedElections();
                     case "4" -> downloadAll(-1);
                     case "5" -> showRegistryStats();
+                    case "6" -> exportForCmsInteractive();
+                    case "7" -> importCmsStatusesInteractive();
+                    case "8" -> verifyFiles(true);
+                    case "9" -> purgeAllInteractive();
                     case "0" -> {
                         out.println("Выход.");
                         return;
                     }
-                    default -> out.println("Неизвестная команда. Введите цифру от 0 до 5.");
+                    default -> out.println("Неизвестная команда. Введите цифру от 0 до 9.");
                 }
             } catch (Exception e) {
                 System.err.printf("[ERROR] Ошибка выполнения команды: %s%n", e.getMessage());
@@ -109,14 +122,19 @@ public class ConsoleApp {
     private void printMenu() {
         out.println();
         out.println("============================================================");
-        out.printf("Управление загрузчиком ЦИК РБ | В реестре: %d | Ожидают CMS: %d%n",
-                registry.size(), registry.getPendingForCms().size());
+        out.printf("Управление загрузчиком ЦИК РБ | Файлов: %d | Размещений: %d | Ожидают CMS: %d%n",
+                registry.size(), registry.placementCount(),
+                registry.getPlacements(null, CmsStatus.PENDING).size());
         out.println("============================================================");
         out.println("1. Посмотреть, по каким выборам уже скачаны документы");
         out.println("2. Посмотреть список выборов на сайте (что можно скачать)");
         out.println("3. Скачать документы по выбранным кампаниям (по номеру)");
         out.println("4. Скачать документы по ВСЕМ выборам");
         out.println("5. Подробная статистика реестра (для CMS)");
+        out.println("6. Экспорт документов для CMS в CSV");
+        out.println("7. Импорт статусов CMS из заполненного CSV");
+        out.println("8. Проверить целостность скачанных файлов (и восстановить битые)");
+        out.println("9. Удалить ВСЕ скачанные документы и очистить реестр");
         out.println("0. Выход");
     }
 
@@ -156,17 +174,19 @@ public class ConsoleApp {
         }
 
         RegistryStore.ElectionSummary selected = summaries.get(idx);
-        List<DocumentRecord> docs = registry.getDocumentsByElectionUrl(selected.electionUrl());
+        List<RegistryStore.PlacedDocument> docs = registry.getDocumentsByElectionUrl(selected.electionUrl());
         out.printf("%nДокументы кампании [%s] %s (%d шт.):%n",
                 safeText(selected.electionYear(), "-"), selected.electionTitle(), docs.size());
         for (int i = 0; i < docs.size(); i++) {
-            DocumentRecord d = docs.get(i);
-            out.printf("  %3d. [%s] (%s) %s — %s%n",
+            RegistryStore.PlacedDocument pd = docs.get(i);
+            Placement p = pd.placement();
+            out.printf("  %3d. [%s] (%s / %s) %s — %s%n",
                     i + 1,
-                    d.cmsStatus(),
-                    safeText(d.sectionTab(), "Основное"),
-                    d.fileName(),
-                    formatSize(d.sizeBytes()));
+                    p.cmsStatus(),
+                    safeText(p.sectionTab(), "Основное"),
+                    safeText(p.itemTitle(), "-"),
+                    safeText(p.linkText(), pd.document().fileName()),
+                    formatSize(pd.document().sizeBytes()));
         }
     }
 
@@ -249,20 +269,212 @@ public class ConsoleApp {
      */
     private void showRegistryStats() {
         List<DocumentRecord> all = registry.getAllDocuments();
-        long pending = all.stream().filter(d -> d.cmsStatus() == CmsStatus.PENDING).count();
-        long uploaded = all.stream().filter(d -> d.cmsStatus() == CmsStatus.UPLOADED).count();
-        long failed = all.stream().filter(d -> d.cmsStatus() == CmsStatus.FAILED).count();
         long totalBytes = all.stream().mapToLong(DocumentRecord::sizeBytes).sum();
         long aliasCount = all.stream().mapToLong(d -> d.aliasUrls().size()).sum();
+        long multiPlaced = all.stream().filter(d -> d.placements().size() > 1).count();
 
         out.println("\n--- Статистика реестра (registry.json) ---");
-        out.println("Уникальных документов: " + all.size());
-        out.println("Суммарный размер:      " + formatSize(totalBytes));
-        out.println("Дублей по ссылкам:     " + aliasCount + " (сохранены как aliasUrls)");
-        out.println("Кампаний в реестре:    " + registry.getElectionSummaries().size());
-        out.println("CMS PENDING:           " + pending);
-        out.println("CMS UPLOADED:          " + uploaded);
-        out.println("CMS FAILED:            " + failed);
+        out.println("Уникальных файлов:          " + all.size());
+        out.println("Размещений (карточек CMS):  " + registry.placementCount());
+        out.println("Файлов в нескольких местах: " + multiPlaced);
+        out.println("Суммарный размер:           " + formatSize(totalBytes));
+        out.println("Дублей по ссылкам:          " + aliasCount + " (сохранены как aliasUrls)");
+        out.println("Кампаний в реестре:         " + registry.getElectionSummaries().size());
+        out.println("CMS PENDING (размещений):   " + registry.getPlacements(null, CmsStatus.PENDING).size());
+        out.println("CMS UPLOADED (размещений):  " + registry.getPlacements(null, CmsStatus.UPLOADED).size());
+        out.println("CMS FAILED (размещений):    " + registry.getPlacements(null, CmsStatus.FAILED).size());
+    }
+
+    /**
+     * Выгружает размещения в CSV для заведения в CMS: все ожидающие или только по одной кампании.
+     */
+    private void exportForCmsInteractive() throws IOException {
+        List<RegistryStore.ElectionSummary> summaries = registry.getElectionSummaries();
+        if (summaries.isEmpty()) {
+            out.println("\nРеестр пуст — экспортировать нечего.");
+            return;
+        }
+        out.println("\nЧто выгрузить?");
+        out.println("  1. Все ожидающие (PENDING) и с ошибкой (FAILED)");
+        out.println("  2. Ожидающие по одной кампании");
+        out.println("  3. Вообще всё (включая уже UPLOADED)");
+        String mode = readLine("Выбор (Enter — отмена): ");
+        if (mode == null || mode.isBlank()) {
+            return;
+        }
+        switch (mode.trim()) {
+            case "1" -> exportPending(null, "pending");
+            case "2" -> {
+                for (int i = 0; i < summaries.size(); i++) {
+                    RegistryStore.ElectionSummary s = summaries.get(i);
+                    out.printf("%2d. [%s] %s — ожидают: %d%n",
+                            i + 1, safeText(s.electionYear(), "-"), s.electionTitle(), s.pendingCount() + s.failedCount());
+                }
+                int idx = parseSingleIndex(safeText(readLine("Номер кампании: "), ""), summaries.size());
+                if (idx == -1) {
+                    out.println("Некорректный номер.");
+                    return;
+                }
+                RegistryStore.ElectionSummary s = summaries.get(idx);
+                exportPending(s.electionUrl(), s.electionYear() + "_" + UrlUtils.extractFileNameFromUrl(s.electionUrl()));
+            }
+            case "3" -> {
+                Path file = cmsManifest.exportPlacements(registry.getPlacements(null), "all");
+                out.printf("Выгружено размещений: %d -> %s%n", registry.placementCount(), file.toAbsolutePath());
+            }
+            default -> out.println("Неизвестный вариант.");
+        }
+    }
+
+    /**
+     * Выгружает ожидающие (PENDING/FAILED) размещения в CSV без вопросов; используется и из CLI ({@code --export}).
+     *
+     * @param electionUrl кампания или {@code null} для всех
+     */
+    public void exportPending(String electionUrl, String label) throws IOException {
+        List<RegistryStore.PlacedDocument> toExport =
+                registry.getPlacements(electionUrl, CmsStatus.PENDING, CmsStatus.FAILED);
+        if (toExport.isEmpty()) {
+            out.println("Нет документов, ожидающих загрузки в CMS.");
+            return;
+        }
+        Path file = cmsManifest.exportPlacements(toExport, label);
+        out.printf("Выгружено размещений: %d -> %s%n", toExport.size(), file.toAbsolutePath());
+        out.println("Заполните колонки cmsStatus (UPLOADED/FAILED) и cmsId, затем выполните импорт (пункт 7).");
+    }
+
+    /**
+     * Импортирует статусы CMS из заполненного CSV-файла.
+     */
+    private void importCmsStatusesInteractive() throws IOException {
+        Optional<Path> latest = findLatestExport();
+        String prompt = latest
+                .map(p -> "Путь к CSV (Enter — последний экспорт " + p.getFileName() + "): ")
+                .orElse("Путь к CSV: ");
+        String input = readLine(prompt);
+        if (input == null) {
+            return;
+        }
+        Path file;
+        if (input.isBlank()) {
+            if (latest.isEmpty()) {
+                out.println("Путь не указан.");
+                return;
+            }
+            file = latest.get();
+        } else {
+            file = Path.of(input.trim().replace("\"", ""));
+        }
+        if (!Files.isRegularFile(file)) {
+            out.println("Файл не найден: " + file.toAbsolutePath());
+            return;
+        }
+        CmsManifest.ImportResult result = cmsManifest.importStatuses(file);
+        out.println("\n--- Импорт статусов CMS ---");
+        out.println("Обновлено:            " + result.updated());
+        out.println("Без изменений:        " + result.unchanged());
+        out.println("Не найдено в реестре: " + result.unknownKeys().size());
+        out.println("Строк с ошибками:     " + result.invalidRows().size());
+        result.invalidRows().stream().limit(20).forEach(r -> out.println("  " + r));
+        result.unknownKeys().stream().limit(20).forEach(k -> out.println("  неизвестный ключ: " + k));
+    }
+
+    /**
+     * Проверяет, что все файлы из реестра лежат на диске и не повреждены; по желанию перекачивает проблемные.
+     *
+     * @param interactive спрашивать ли про восстановление
+     * @return количество проблемных файлов, оставшихся после проверки
+     */
+    public int verifyFiles(boolean interactive) throws IOException {
+        List<DocumentRecord> all = registry.getAllDocuments();
+        out.printf("%nПроверяю %d файлов...%n", all.size());
+        List<DocumentRecord> broken = new ArrayList<>();
+        for (DocumentRecord d : all) {
+            Optional<String> problem = fileDownloader.verify(d);
+            if (problem.isPresent()) {
+                broken.add(d);
+                out.printf("  [ПРОБЛЕМА] %s — %s%n", d.localPath(), problem.get());
+            }
+        }
+        if (broken.isEmpty()) {
+            out.println("Все файлы на месте и совпадают с реестром.");
+            return 0;
+        }
+        out.printf("Проблемных файлов: %d из %d%n", broken.size(), all.size());
+        if (!interactive) {
+            return broken.size();
+        }
+        String answer = readLine("Перекачать проблемные файлы с сайта? (y/N): ");
+        if (answer == null || !answer.trim().equalsIgnoreCase("y")) {
+            return broken.size();
+        }
+        int left = 0;
+        for (DocumentRecord d : broken) {
+            FileDownloader.DownloadOutcome outcome = fileDownloader.restore(d);
+            if (outcome.status() == Status.DOWNLOADED) {
+                out.printf("  [OK] %s%n", d.localPath());
+            } else {
+                left++;
+                System.err.printf("  [FAIL] %s: %s%n", d.localPath(), outcome.detail());
+            }
+        }
+        out.printf("Восстановлено: %d, осталось проблемных: %d%n", broken.size() - left, left);
+        return left;
+    }
+
+    /**
+     * Удаляет все скачанные файлы и очищает реестр после явного подтверждения словом УДАЛИТЬ.
+     */
+    private void purgeAllInteractive() throws IOException {
+        int uploaded = registry.getPlacements(null, CmsStatus.UPLOADED).size();
+        out.println("\n!!! ВНИМАНИЕ !!!");
+        out.printf("Будут безвозвратно удалены все файлы в %s (%d док., %s)%n",
+                fileDownloader.getDownloadRoot(),
+                registry.size(),
+                formatSize(registry.getAllDocuments().stream().mapToLong(DocumentRecord::sizeBytes).sum()));
+        out.println("и очищен registry.json — вместе со статусами загрузки в CMS.");
+        if (uploaded > 0) {
+            out.printf("В реестре %d размещений уже отмечены как UPLOADED — эта информация будет потеряна.%n", uploaded);
+            out.println("Рекомендуется сначала сделать экспорт (пункт 6, вариант 3).");
+        }
+        String confirm = readLine("Для подтверждения введите УДАЛИТЬ: ");
+        if (confirm == null || !"УДАЛИТЬ".equals(confirm.trim())) {
+            out.println("Отменено, ничего не удалено.");
+            return;
+        }
+        FileDownloader.PurgeResult result = purgeAll();
+        out.printf("Удалено файлов: %d (%s). Реестр очищен.%n",
+                result.deletedFiles(), formatSize(result.deletedBytes()));
+    }
+
+    /**
+     * Удаляет все скачанные файлы и очищает реестр без подтверждения.
+     */
+    public FileDownloader.PurgeResult purgeAll() throws IOException {
+        FileDownloader.PurgeResult result = fileDownloader.purgeAllDownloads();
+        registry.clear();
+        registry.save();
+        return result;
+    }
+
+    private Optional<Path> findLatestExport() {
+        Path dir = cmsManifest.getExportDir();
+        if (!Files.isDirectory(dir)) {
+            return Optional.empty();
+        }
+        try (var files = Files.list(dir)) {
+            return files
+                    .filter(f -> f.getFileName().toString().endsWith(".csv"))
+                    .max((a, b) -> {
+                        try {
+                            return Files.getLastModifiedTime(a).compareTo(Files.getLastModifiedTime(b));
+                        } catch (IOException e) {
+                            return 0;
+                        }
+                    });
+        } catch (IOException e) {
+            return Optional.empty();
+        }
     }
 
     /**
@@ -274,7 +486,9 @@ public class ConsoleApp {
         int downloaded = 0;
         int skippedByUrl = 0;
         int duplicateByHash = 0;
+        int placementsAdded = 0;
         int failed = 0;
+        List<String> failedUrls = new ArrayList<>();
 
         for (int i = 0; i < elections.size(); i++) {
             RecGovScraper.ElectionInfo election = elections.get(i);
@@ -305,15 +519,28 @@ public class ConsoleApp {
                         out.printf("  [NEW] %s -> %s%n", doc.url(), outcome.detail());
                     }
                     case SKIPPED_URL -> skippedByUrl++;
+                    case PLACEMENT_ADDED -> {
+                        placementsAdded++;
+                        out.printf("  [+МЕСТО] (%s / %s) %s%n",
+                                safeText(doc.sectionTab(), "Основное"), safeText(doc.itemTitle(), "-"), outcome.detail());
+                    }
                     case DUPLICATE_HASH -> {
                         duplicateByHash++;
                         out.printf("  [DUP SHA-256] %s (совпадает с %s)%n", doc.url(), outcome.detail());
                     }
                     case FAILED -> {
                         failed++;
+                        failedUrls.add(doc.url() + " — " + outcome.detail());
                         System.err.printf("  [FAIL] %s: %s%n", doc.url(), outcome.detail());
                     }
                 }
+            }
+
+            // Новые размещения копятся в памяти — сохраняем реестр один раз на кампанию
+            try {
+                registry.saveIfDirty();
+            } catch (IOException e) {
+                System.err.printf("  [ERROR] Не удалось сохранить реестр: %s%n", e.getMessage());
             }
         }
 
@@ -323,9 +550,15 @@ public class ConsoleApp {
         out.println("Скачано новых файлов:     " + downloaded);
         out.println("Пропущено (известный URL): " + skippedByUrl);
         out.println("Дубликатов (SHA-256):     " + duplicateByHash);
+        out.println("Новых мест публикации:    " + placementsAdded);
         out.println("Ошибок скачивания:        " + failed);
-        out.println("Всего в реестре:          " + registry.size());
-        out.println("Ожидают загрузки в CMS:   " + registry.getPendingForCms().size());
+        out.println("Файлов в реестре:         " + registry.size());
+        out.println("Размещений в реестре:     " + registry.placementCount());
+        out.println("Ожидают загрузки в CMS:   " + registry.getPlacements(null, CmsStatus.PENDING).size());
+        if (!failedUrls.isEmpty()) {
+            out.println("\nНе скачались (повторный запуск попробует их снова):");
+            failedUrls.forEach(f -> out.println("  " + f));
+        }
     }
 
     /**

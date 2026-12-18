@@ -8,23 +8,28 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Скачивает найденные документы, выполняет двухуровневую проверку на дубликаты
- * (по URL до скачивания и по SHA-256 хешу после загрузки во временный файл)
- * и сохраняет метаданные в {@link RegistryStore}.
+ * (по URL до скачивания и по SHA-256 хешу после загрузки во временный файл),
+ * запоминает все места публикации файла и сохраняет метаданные в {@link RegistryStore}.
+ * Также умеет проверять целостность скачанных файлов, восстанавливать их и удалять все загрузки.
  */
 public class FileDownloader {
 
@@ -69,9 +74,13 @@ public class FileDownloader {
      */
     public DownloadOutcome download(RecGovScraper.DiscoveredDocument doc) {
         String url = doc.url();
-        // Быстрая проверка до сетевого запроса: если URL уже известен, повторно не качаем
+        Placement placement = Placement.from(doc);
+        // Быстрая проверка до сетевого запроса: если URL уже известен, повторно не качаем,
+        // но запоминаем новое место публикации (другая вкладка/кампания) — оно нужно для CMS
         if (registry.containsUrl(url)) {
-            return DownloadOutcome.skippedUrl();
+            return registry.addPlacementByUrl(url, placement)
+                    ? DownloadOutcome.placementAdded(registry.findByUrl(url).map(DocumentRecord::localPath).orElse(""))
+                    : DownloadOutcome.skippedUrl();
         }
 
         Path tempFile = tempDir.resolve(UUID.randomUUID() + ".part");
@@ -82,6 +91,7 @@ public class FileDownloader {
             Optional<DocumentRecord> existingByHash = registry.findBySha256(payload.sha256());
             if (existingByHash.isPresent()) {
                 registry.addAliasUrl(payload.sha256(), url);
+                registry.addPlacementBySha256(payload.sha256(), placement);
                 registry.save();
                 return DownloadOutcome.duplicateHash(existingByHash.get().localPath());
             }
@@ -95,28 +105,16 @@ public class FileDownloader {
             Path targetFile = resolveUniqueTarget(electionDir, safeFileName);
             Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
 
-            String relativePath = downloadRoot.getParent() != null
-                    ? downloadRoot.getParent().relativize(targetFile).toString().replace('\\', '/')
-                    : targetFile.toString().replace('\\', '/');
+            String relativePath = toRelativePath(targetFile);
 
-            DocumentRecord record = new DocumentRecord(
-                    url,
+            DocumentRecord record = DocumentRecord.newDownloaded(
+                    placement,
                     payload.sha256(),
                     payload.sizeBytes(),
                     payload.contentType(),
                     targetFile.getFileName().toString(),
                     relativePath,
-                    doc.election().year(),
-                    doc.election().date(),
-                    doc.election().title(),
-                    doc.election().url(),
-                    doc.sectionTab(),
-                    doc.itemTitle(),
-                    doc.linkText(),
-                    Instant.now(),
-                    CmsStatus.PENDING,
-                    null,
-                    List.of()
+                    Instant.now()
             );
 
             registry.registerNew(record);
@@ -130,6 +128,122 @@ public class FileDownloader {
             } catch (IOException ignored) {
             }
         }
+    }
+
+    /**
+     * Проверяет, что файл документа лежит на диске и совпадает с реестром по размеру и SHA-256.
+     *
+     * @return описание проблемы или пустой {@link Optional}, если файл в порядке
+     */
+    public Optional<String> verify(DocumentRecord record) {
+        Path file = resolveLocalPath(record.localPath());
+        try {
+            if (!Files.isRegularFile(file)) {
+                return Optional.of("файл отсутствует");
+            }
+            long size = Files.size(file);
+            if (size != record.sizeBytes()) {
+                return Optional.of("размер " + size + " Б вместо " + record.sizeBytes() + " Б");
+            }
+            if (record.sha256() != null && !record.sha256().equals(computeSha256(file))) {
+                return Optional.of("SHA-256 не совпадает (файл повреждён или изменён)");
+            }
+            return Optional.empty();
+        } catch (IOException e) {
+            return Optional.of("ошибка чтения: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Перекачивает отсутствующий или повреждённый файл по его ссылкам (основной и алиасам)
+     * и кладёт по тому же пути. Файл принимается, только если SHA-256 совпадает с реестром.
+     */
+    public DownloadOutcome restore(DocumentRecord record) {
+        List<String> candidates = new ArrayList<>();
+        candidates.add(record.url());
+        candidates.addAll(record.aliasUrls());
+
+        String lastError = "нет ссылок для скачивания";
+        for (String candidate : candidates) {
+            Path tempFile = tempDir.resolve(UUID.randomUUID() + ".part");
+            try {
+                DownloadPayload payload = fetchWithRetries(candidate, tempFile);
+                if (record.sha256() != null && !record.sha256().equals(payload.sha256())) {
+                    lastError = "содержимое по ссылке изменилось на сайте: " + candidate;
+                    continue;
+                }
+                Path target = resolveLocalPath(record.localPath());
+                Files.createDirectories(target.getParent());
+                Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING);
+                return DownloadOutcome.downloaded(record.localPath());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return DownloadOutcome.failed("прервано");
+            } catch (Exception e) {
+                lastError = e.getMessage();
+            } finally {
+                try {
+                    Files.deleteIfExists(tempFile);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return DownloadOutcome.failed(lastError);
+    }
+
+    /**
+     * Удаляет ВСЕ скачанные файлы и папки внутри корневой папки загрузок (сама папка остаётся).
+     * Удаление ограничено папкой загрузок: пути за её пределами не затрагиваются, ссылки не разыменовываются.
+     */
+    public PurgeResult purgeAllDownloads() throws IOException {
+        long[] counters = new long[2]; // [0] — файлов, [1] — байт
+        if (!Files.exists(downloadRoot)) {
+            Files.createDirectories(tempDir);
+            return new PurgeResult(0, 0);
+        }
+
+        List<Path> paths;
+        try (Stream<Path> walk = Files.walk(downloadRoot)) {
+            paths = walk.sorted(Comparator.reverseOrder()).toList();
+        }
+        for (Path path : paths) {
+            Path normalized = path.toAbsolutePath().normalize();
+            if (normalized.equals(downloadRoot) || !normalized.startsWith(downloadRoot)) {
+                continue;
+            }
+            if (Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+                counters[0]++;
+                counters[1] += Files.size(normalized);
+            }
+            Files.deleteIfExists(normalized);
+        }
+        Files.createDirectories(tempDir);
+        return new PurgeResult(counters[0], counters[1]);
+    }
+
+    /**
+     * Возвращает корневую папку загрузок.
+     */
+    public Path getDownloadRoot() {
+        return downloadRoot;
+    }
+
+    /**
+     * Превращает путь из {@code localPath} реестра (относительно папки проекта) в абсолютный путь на диске.
+     */
+    public Path resolveLocalPath(String localPath) {
+        Path p = Path.of(localPath);
+        if (p.isAbsolute()) {
+            return p.normalize();
+        }
+        Path base = downloadRoot.getParent() != null ? downloadRoot.getParent() : downloadRoot;
+        return base.resolve(p).normalize();
+    }
+
+    private String toRelativePath(Path targetFile) {
+        Path base = downloadRoot.getParent();
+        Path rel = base != null ? base.relativize(targetFile) : targetFile;
+        return rel.toString().replace('\\', '/');
     }
 
     /**
@@ -241,6 +355,12 @@ public class FileDownloader {
     }
 
     /**
+     * Итог удаления всех скачанных файлов.
+     */
+    public record PurgeResult(long deletedFiles, long deletedBytes) {
+    }
+
+    /**
      * Результат обработки документа загрузчиком.
      */
     public record DownloadOutcome(Status status, String detail) {
@@ -250,6 +370,10 @@ public class FileDownloader {
 
         static DownloadOutcome skippedUrl() {
             return new DownloadOutcome(Status.SKIPPED_URL, "");
+        }
+
+        static DownloadOutcome placementAdded(String existingPath) {
+            return new DownloadOutcome(Status.PLACEMENT_ADDED, existingPath);
         }
 
         static DownloadOutcome duplicateHash(String existingPath) {

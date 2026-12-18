@@ -37,3 +37,8 @@ build/
 
 ### Mac OS ###
 .DS_Store
+
+### cms-parser ###
+downloads/.tmp/
+registry.json.tmp
+cms-export/

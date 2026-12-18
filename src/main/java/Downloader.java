@@ -1,3 +1,4 @@
+import com.vention.cmsparser.CmsManifest;
 import com.vention.cmsparser.ConsoleApp;
 import com.vention.cmsparser.FileDownloader;
 import com.vention.cmsparser.RecGovScraper;
@@ -10,9 +11,15 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Точка входа для управления парсером и загрузчиком документов ЦИК РБ:
- * без аргументов запускает интерактивное консольное меню, с {@code --all} или {@code --limit=N}
- * работает в пакетном режиме.
+ * Точка входа для управления парсером и загрузчиком документов ЦИК РБ.
+ *
+ * <p>Без аргументов запускает интерактивное консольное меню. Пакетные режимы:
+ * <ul>
+ *     <li>{@code --all} — скачать документы по всем кампаниям;</li>
+ *     <li>{@code --limit=N} — только по первым N кампаниям;</li>
+ *     <li>{@code --export} — выгрузить ожидающие загрузки в CMS документы в CSV ({@code cms-export/});</li>
+ *     <li>{@code --verify} — проверить целостность скачанных файлов (код выхода 1, если есть проблемы).</li>
+ * </ul>
  */
 public class Downloader {
 
@@ -24,6 +31,8 @@ public class Downloader {
 
     // Держим ссылку на логгер, чтобы настройки уровня не сбросились сборщиком мусора
     private static final Logger COOKIE_LOGGER = Logger.getLogger("java.net.CookieManager");
+
+    private static final Path CMS_EXPORT_DIR = Paths.get("cms-export");
 
     private static final Set<String> DOC_EXTENSIONS = Set.of(
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
@@ -40,13 +49,25 @@ public class Downloader {
 
         RegistryStore registry = new RegistryStore(REGISTRY_FILE);
         registry.load();
-        System.out.printf("Загружен реестр (%d док.) из %s%n",
-                registry.size(), REGISTRY_FILE.toAbsolutePath());
+        System.out.printf("Загружен реестр (%d файлов, %d размещений) из %s%n",
+                registry.size(), registry.placementCount(), REGISTRY_FILE.toAbsolutePath());
 
         RecGovScraper scraper = new RecGovScraper(DOC_EXTENSIONS);
         FileDownloader fileDownloader = new FileDownloader(DOWNLOAD_DIR, registry);
-        ConsoleApp app = new ConsoleApp(TARGET_URL, registry, scraper, fileDownloader);
+        CmsManifest cmsManifest = new CmsManifest(registry, CMS_EXPORT_DIR);
+        ConsoleApp app = new ConsoleApp(TARGET_URL, registry, scraper, fileDownloader, cmsManifest);
 
+        if (hasFlag(args, "--export")) {
+            app.exportPending(null, "pending");
+            return;
+        }
+        if (hasFlag(args, "--verify")) {
+            int problems = app.verifyFiles(false);
+            if (problems > 0) {
+                System.exit(1);
+            }
+            return;
+        }
         if (hasFlag(args, "--all")) {
             app.downloadAll(-1);
             return;
