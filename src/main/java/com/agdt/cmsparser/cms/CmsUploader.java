@@ -290,13 +290,31 @@ public class CmsUploader {
                     (existingCampaign == null ? "кампания будет создана" : "кампания найдена (id " + campaignId + ")")
                             + (existingPage == null ? ", страница будет создана" + own.note()
                             : ", страница будет дополнена (id " + pageId + ")")
-                            + "; " + summary + ", новых файлов: " + toUploadNames.size() + " → план: " + plan.toAbsolutePath(),
+                            + "; " + summary + ", новых файлов: " + toUploadNames.size()
+                            + (findIncompleteRows(merge.body().path("layout")).isEmpty() ? ""
+                            : "; ВНИМАНИЕ, на странице есть незаполненные строки, она будет сохранена черновиком: "
+                            + String.join("; ", findIncompleteRows(merge.body().path("layout"))))
+                            + " → план: " + plan.toAbsolutePath(),
                     campaignId, pageId, merge.newBlocks(), docsAdded, 0);
         }
 
-        JsonNode page = existingPage == null
-                ? api.create(config.pages(), merge.body())
-                : api.update(config.pages(), pageId, merge.body());
+        // В черновике страницы могут быть незаполненные строки (Payload разрешает их только в черновике).
+        // С ними публикация не пройдёт — сохраняем черновиком и сообщаем, что дозаполнить
+        List<String> incomplete = findIncompleteRows(merge.body().path("layout"));
+        String draftNote = "";
+        if (!incomplete.isEmpty() && "published".equals(merge.body().path("_status").asText())) {
+            merge.body().put("_status", "draft");
+            draftNote = "; страница сохранена ЧЕРНОВИКОМ — дозаполните и опубликуйте вручную: " + String.join("; ", incomplete);
+        }
+        JsonNode page;
+        try {
+            page = existingPage == null
+                    ? api.create(config.pages(), merge.body())
+                    : api.update(config.pages(), pageId, merge.body());
+        } catch (PayloadClient.CmsHttpException e) {
+            Path dump = dumpFailedRequest(slug, merge.body());
+            throw new IOException(e.getMessage() + " (тело запроса: " + dump.toAbsolutePath() + ")", e);
+        }
         pageId = page.get("id").asLong();
 
         if (existingCampaign == null) {
@@ -324,8 +342,60 @@ public class CmsUploader {
 
         return new Result(campaign.title(), existingPage == null && existingCampaign == null ? Outcome.CREATED : Outcome.UPDATED,
                 summary + ", загружено файлов: " + uploaded
-                        + (own.note().isEmpty() ? "" : ", создана своя страница" + own.note()),
+                        + (own.note().isEmpty() ? "" : ", создана своя страница" + own.note()) + draftNote,
                 campaignId, pageId, merge.newBlocks(), docsAdded, uploaded);
+    }
+
+    /**
+     * Ищет в блоках «Список документов» строки, которые не пройдут проверку при публикации:
+     * группа без названия или без документов, документ без наименования.
+     */
+    static List<String> findIncompleteRows(JsonNode layout) {
+        List<String> problems = new ArrayList<>();
+        int bi = 0;
+        for (JsonNode block : layout) {
+            bi++;
+            if (!BLOCK_TYPE.equals(block.path("blockType").asText())) {
+                continue;
+            }
+            String where = "Блок " + bi + " «" + label(block) + "»";
+            checkDocs(block.path("documents"), where, problems);
+            int gi = 0;
+            for (JsonNode g : block.path("groups")) {
+                gi++;
+                String gWhere = where + " › группа " + gi;
+                if (g.path("title").asText("").isBlank()) {
+                    problems.add(gWhere + ": нет названия группы");
+                }
+                if (!g.path("documents").isArray() || g.path("documents").isEmpty()) {
+                    problems.add(gWhere + " «" + g.path("title").asText("") + "»: нет документов");
+                }
+                checkDocs(g.path("documents"), gWhere, problems);
+            }
+        }
+        return problems;
+    }
+
+    private static void checkDocs(JsonNode docs, String where, List<String> problems) {
+        int di = 0;
+        for (JsonNode d : docs) {
+            di++;
+            if (d.path("name").asText("").isBlank()) {
+                problems.add(where + " › документ " + di + ": нет наименования");
+            }
+        }
+    }
+
+    private Path dumpFailedRequest(String slug, ObjectNode body) {
+        try {
+            Path dir = dryRunDir.getParent() == null ? dryRunDir : dryRunDir.getParent().resolve("errors");
+            Files.createDirectories(dir);
+            Path file = dir.resolve(UrlUtils.sanitizePathSegment(slug, 150) + "-" + System.currentTimeMillis() + ".json");
+            mapper.writeValue(file.toFile(), body);
+            return file;
+        } catch (IOException e) {
+            return Path.of("(не удалось сохранить: " + e.getMessage() + ")");
+        }
     }
 
     private void markUploaded(List<Map.Entry<PlannedDoc, String>> docs, Long pageId) throws IOException {

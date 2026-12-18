@@ -311,6 +311,28 @@ class CmsUploaderTest {
     }
 
     @Test
+    void pageWithIncompleteDraftRowsIsSavedAsDraftAndRowsAreReported() throws Exception {
+        long pageId = cms.insert("pages", """
+                {"title":"%s","_status":"draft","anchorNav":[{"anchor":"general-info","label":"Общая информация"}],
+                 "layout":[{"blockType":"documentList","anchor":"general-info","subtitle":"Общая информация","layout":"groups",
+                   "groups":[{"title":"","documents":[{"name":"","file":null}]},{"title":"Начатая группа","documents":[]}]}]}"""
+                .formatted(TITLE));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
+
+        CmsUploader.Result r = uploader(cms).upload(E, false);
+
+        assertEquals(CmsUploader.Outcome.UPDATED, r.outcome(), r.message());
+        assertTrue(r.message().contains("ЧЕРНОВИКОМ"), r.message());
+        assertTrue(r.message().contains("группа 1: нет названия группы"), r.message());
+        assertTrue(r.message().contains("«Начатая группа»: нет документов"), r.message());
+        JsonNode page = cms.byId("pages", pageId);
+        assertEquals("draft", page.path("_status").asText(), "не публикуем страницу с незаполненными строками");
+        assertEquals(List.of("", "Начатая группа", "Сообщения", "Презентация"), groupTitles(page.path("layout").get(0)),
+                "ручные строки сохранены, наши документы добавлены");
+    }
+
+    @Test
     void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
         CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
                 project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
