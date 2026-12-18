@@ -180,6 +180,46 @@ public class CmsMenu {
                 applied.stream().filter(CmsUploader.DedupResult::changed).count());
     }
 
+    /**
+     * Заменяет на страницах кампаний названия документов «.DOC»/«.PDF» на настоящие (из реестра).
+     * Сначала показывает замены, применяет после подтверждения.
+     */
+    public void fixNames(List<String> electionUrls, BufferedReader in, PrintStream out, boolean confirm) throws IOException {
+        CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));
+        TabMapping tabs = TabMapping.load(projectDir.resolve("cms-tabs.txt"));
+        out.println("CMS: " + config.baseUrl());
+        PayloadClient client = new PayloadClient(config);
+        out.println("Вход выполнен: " + CmsCredentials.authenticate(client, in, out));
+        CmsUploader uploader = new CmsUploader(config, client, registry, files, tabs,
+                projectDir.resolve("cms-export").resolve("dry-run"), out, LocalDate.now());
+
+        // Сначала сверяем медиафайлы, чтобы сопоставить документы страниц с реестром по ID файла
+        uploader.syncMedia();
+        CmsUploader.NameFixReport plan = uploader.fixGenericNames(electionUrls, false);
+        String lastPage = "";
+        for (CmsUploader.NameFix f : plan.fixes()) {
+            if (!f.pageTitle().equals(lastPage)) {
+                out.printf("%n  Страница «%s» (id %d)%n", f.pageTitle(), f.pageId());
+                lastPage = f.pageTitle();
+            }
+            out.printf("    [%s] «%s» → «%s»%n", f.section(), f.oldName(), f.newName());
+        }
+        plan.unresolved().forEach(u -> out.println("  [не найдено] " + u));
+        out.printf("%nЗамен: %d, без названия в реестре: %d%n", plan.fixes().size(), plan.unresolved().size());
+        if (plan.fixes().isEmpty()) {
+            return;
+        }
+        if (confirm) {
+            String ok = prompt(in, out, "Применить замены в CMS? (да/нет): ");
+            if (ok == null || !ok.trim().equalsIgnoreCase("да")) {
+                out.println("Отменено, в CMS ничего не изменено.");
+                return;
+            }
+        }
+        CmsUploader.NameFixReport done = uploader.fixGenericNames(electionUrls, true);
+        out.printf("Готово: исправлено названий: %d. Прежние версии страниц — во вкладке Versions.%n", done.fixes().size());
+    }
+
     private void run(List<String> electionUrls, Mode mode, BufferedReader in, PrintStream out, boolean confirm)
             throws IOException {
         CmsConfig config = CmsConfig.load(projectDir.resolve("cms.properties"));

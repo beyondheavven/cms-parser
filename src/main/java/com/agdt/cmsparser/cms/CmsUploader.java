@@ -148,6 +148,9 @@ public class CmsUploader {
         Placement p = pd.placement();
         String link = clean(p.linkText());
         String sub = clean(p.subItemTitle());
+        if (com.agdt.cmsparser.RecGovScraper.isGenericLinkText(link) && !sub.isEmpty()) {
+            link = ""; // «.DOC»/«.PDF» — не название; берём заголовок вложенного пункта
+        }
         // Ссылка бывает короткой («Презентация»), а полное название — в заголовке вложенного пункта
         boolean preferSub = !sub.isEmpty() && (link.isEmpty()
                 || (sub.length() > link.length() && sub.toLowerCase(Locale.ROOT).startsWith(link.toLowerCase(Locale.ROOT))));
@@ -813,6 +816,122 @@ public class CmsUploader {
             }
         }
         return "без названия";
+    }
+
+    // ------------------------------------------------------------------ исправление названий «.DOC»/«.PDF»
+
+    /** Одна замена названия документа на странице CMS. */
+    public record NameFix(long pageId, String pageTitle, String section, String oldName, String newName, Long mediaId) {
+    }
+
+    /** Итог поиска замен: сами замены и документы, для которых настоящее название в реестре не найдено. */
+    public record NameFixReport(List<NameFix> fixes, List<String> unresolved) {
+    }
+
+    /**
+     * Находит на страницах кампаний документы с названиями вида «.DOC», «.PDF» (так ссылки подписаны на старом сайте)
+     * и подставляет настоящие названия из реестра (берутся из текста рядом со ссылкой при сканировании).
+     * Документ сопоставляется по ID медиафайла. Подпись (alt) таких медиафайлов тоже исправляется.
+     *
+     * @param electionUrls кампании для проверки
+     * @param apply        {@code false} — только показать замены
+     */
+    public NameFixReport fixGenericNames(List<String> electionUrls, boolean apply) throws IOException {
+        List<NameFix> fixes = new ArrayList<>();
+        List<String> unresolved = new ArrayList<>();
+        Set<Long> seenPages = new HashSet<>();
+        for (String url : electionUrls) {
+            List<RegistryStore.PlacedDocument> placements = registry.getElectionPlacementsOrdered(url);
+            if (placements.isEmpty()) {
+                continue;
+            }
+            PlannedCampaign campaign = planCampaign(placements);
+            JsonNode page = findOwnPage(campaign, findCampaign(campaign), pageSlug(campaign)).page();
+            if (page == null || !seenPages.add(page.path("id").asLong())) {
+                continue;
+            }
+            long pageId = page.path("id").asLong();
+
+            Map<Long, List<RegistryStore.PlacedDocument>> byMedia = new LinkedHashMap<>();
+            for (RegistryStore.PlacedDocument pd : placements) {
+                if (pd.document().cmsMediaId() != null) {
+                    byMedia.computeIfAbsent(pd.document().cmsMediaId(), k -> new ArrayList<>()).add(pd);
+                }
+            }
+
+            ObjectNode body = mapper.createObjectNode();
+            body.set("anchorNav", page.path("anchorNav").deepCopy());
+            ArrayNode layout = body.putArray("layout");
+            List<NameFix> pageFixes = new ArrayList<>();
+            for (JsonNode b : page.path("layout")) {
+                ObjectNode block = (ObjectNode) b.deepCopy();
+                layout.add(block);
+                if (!BLOCK_TYPE.equals(block.path("blockType").asText())) {
+                    continue;
+                }
+                String section = tabs.sectionOf(block);
+                List<JsonNode> docs = new ArrayList<>();
+                block.path("documents").forEach(docs::add);
+                block.path("groups").forEach(g -> g.path("documents").forEach(docs::add));
+                for (JsonNode d : docs) {
+                    String name = d.path("name").asText("");
+                    if (!com.agdt.cmsparser.RecGovScraper.isGenericLinkText(name)) {
+                        continue;
+                    }
+                    Long mediaId = relationId(d.get("file"));
+                    String newName = mediaId == null ? null : resolveName(byMedia.get(mediaId), section);
+                    if (newName == null) {
+                        unresolved.add("«" + page.path("title").asText() + "» › " + label(block) + ": «" + name
+                                + "» (файл " + (mediaId == null ? "нет" : mediaId) + ") — в реестре нет названия");
+                        continue;
+                    }
+                    ((ObjectNode) d).put("name", newName);
+                    pageFixes.add(new NameFix(pageId, page.path("title").asText(), label(block), name, newName, mediaId));
+                }
+            }
+            fixes.addAll(pageFixes);
+
+            if (apply && !pageFixes.isEmpty()) {
+                boolean publish = config.publish() && findIncompleteRows(layout).isEmpty()
+                        && "published".equals(page.path("_status").asText("published"));
+                body.put("_status", publish ? "published" : "draft");
+                api.update(config.pages(), pageId, body);
+                for (NameFix f : pageFixes) {
+                    fixMediaAlt(f.mediaId(), f.newName());
+                }
+            }
+        }
+        return new NameFixReport(fixes, unresolved);
+    }
+
+    /** Название из реестра для файла: предпочтительно из того же раздела; только «настоящее» (не «.DOC»). */
+    private String resolveName(List<RegistryStore.PlacedDocument> candidates, String section) {
+        if (candidates == null) {
+            return null;
+        }
+        List<RegistryStore.PlacedDocument> ordered = new ArrayList<>(candidates);
+        ordered.sort((a, b) -> Boolean.compare(
+                !tabs.resolve(a.placement().sectionTab()).anchor().equals(section),
+                !tabs.resolve(b.placement().sectionTab()).anchor().equals(section)));
+        for (RegistryStore.PlacedDocument pd : ordered) {
+            String name = documentName(pd);
+            if (!com.agdt.cmsparser.RecGovScraper.isGenericLinkText(name)) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    private void fixMediaAlt(Long mediaId, String alt) throws IOException {
+        if (mediaId == null || mediaId <= 0) {
+            return;
+        }
+        JsonNode media = api.findById(config.media(), mediaId, 0, false);
+        if (media != null && com.agdt.cmsparser.RecGovScraper.isGenericLinkText(media.path("alt").asText(""))) {
+            ObjectNode patch = mapper.createObjectNode();
+            patch.put("alt", alt);
+            api.update(config.media(), mediaId, patch);
+        }
     }
 
     // ------------------------------------------------------------------ тела запросов

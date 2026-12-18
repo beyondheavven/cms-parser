@@ -93,6 +93,36 @@ public class ConsoleApp {
     }
 
     /**
+     * Находит кампании, где на старом сайте ссылки подписаны «.DOC»/«.PDF», пересканирует их (название берётся
+     * из текста рядом со ссылкой), затем заменяет такие названия на страницах CMS.
+     */
+    private void fixDocumentNames() throws IOException {
+        if (cmsMenu == null) {
+            out.println("Работа с CMS не настроена.");
+            return;
+        }
+        Map<String, RecGovScraper.ElectionInfo> affected = new java.util.LinkedHashMap<>();
+        for (DocumentRecord d : registry.getAllDocuments()) {
+            for (Placement p : d.placements()) {
+                if (RecGovScraper.isGenericLinkText(p.linkText())) {
+                    affected.putIfAbsent(p.electionUrl(), new RecGovScraper.ElectionInfo(
+                            p.electionYear(), p.electionDate(), p.electionTitle(), p.electionUrl()));
+                }
+            }
+        }
+        if (affected.isEmpty()) {
+            out.println("\nВ реестре нет документов с названиями вида «.DOC»/«.PDF» — пересканирование не нужно.");
+        } else {
+            out.printf("%nКампаний с названиями «.DOC»/«.PDF»: %d — пересканирую их на старом сайте:%n", affected.size());
+            affected.values().forEach(e -> out.printf("  [%s] %s%n", e.year(), e.title()));
+            downloadElections(new ArrayList<>(affected.values()));
+        }
+        List<String> urls = registry.getElectionSummaries().stream()
+                .map(RegistryStore.ElectionSummary::electionUrl).toList();
+        cmsMenu.fixNames(urls, in, out, true);
+    }
+
+    /**
      * Подключает пункт меню переноса в CMS.
      */
     public void setCmsMenu(com.agdt.cmsparser.cms.CmsMenu cmsMenu) {
@@ -121,6 +151,7 @@ public class ConsoleApp {
                     case "8" -> verifyFiles(true);
                     case "9" -> purgeAllInteractive();
                     case "11" -> syncWithCms();
+                    case "13" -> fixDocumentNames();
                     case "12" -> {
                         if (cmsMenu == null) {
                             out.println("Работа с CMS не настроена.");
@@ -139,7 +170,7 @@ public class ConsoleApp {
                         out.println("Выход.");
                         return;
                     }
-                    default -> out.println("Неизвестная команда. Введите число от 0 до 12.");
+                    default -> out.println("Неизвестная команда. Введите число от 0 до 13.");
                 }
             } catch (Exception e) {
                 System.err.printf("[ERROR] Ошибка выполнения команды: %s%n", e.getMessage());
@@ -178,6 +209,7 @@ public class ConsoleApp {
         out.println("10. Перенести кампании в CMS (новый сайт)");
         out.println("11. Обновить реестр: пересканировать старый сайт и сверить с CMS");
         out.println("12. Найти и убрать дубли разделов на страницах кампаний в CMS");
+        out.println("13. Исправить названия документов «.DOC»/«.PDF» в CMS");
         out.println("0. Выход");
     }
 

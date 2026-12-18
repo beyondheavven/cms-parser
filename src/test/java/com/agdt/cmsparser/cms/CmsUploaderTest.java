@@ -333,6 +333,41 @@ class CmsUploaderTest {
     }
 
     @Test
+    void genericDocumentNamesOnPageAreReplacedWithRealNames() throws Exception {
+        // Файл в реестре: на сайте ссылка была «.DOC», после пересканирования название взято из абзаца
+        String url = "https://x/appl-reg.doc";
+        Path file = project.resolve("downloads/c/appl-reg.doc");
+        Files.write(file, "appl-reg!!".getBytes(StandardCharsets.UTF_8));
+        Placement p = new Placement(null, url, "2012", "23 сентября", TITLE, E, "Общая информация", "Формы документов", "",
+                "ЗАЯВЛЕНИЕ о согласии баллотироваться", 9, CmsStatus.PENDING, null);
+        registry.registerNew(DocumentRecord.newDownloaded(p, "sha-appl", 10, "application/msword", "appl-reg.doc",
+                "downloads/c/appl-reg.doc", Instant.now()));
+        long media = cms.insert("media", "{\"filename\":\"appl-reg.doc\",\"filesize\":10,\"alt\":\".DOC\"}");
+        registry.setCmsMediaId("sha-appl", media);
+        long pageId = cms.insert("pages", """
+                {"title":"%s","_status":"published","anchorNav":[],"layout":[
+                  {"blockType":"documentList","anchor":"general-info","subtitle":"Общая информация","layout":"groups",
+                   "groups":[{"title":"Формы документов","documents":[{"name":".DOC","file":%d},{"name":".PDF","file":null}]}]}]}"""
+                .formatted(TITLE, media));
+        cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, pageId));
+
+        CmsUploader.NameFixReport preview = uploader(cms).fixGenericNames(List.of(E), false);
+        assertEquals(1, preview.fixes().size());
+        assertEquals("Заявление о согласии баллотироваться", preview.fixes().getFirst().newName());
+        assertEquals(1, preview.unresolved().size(), "«.PDF» без файла — названия не найти");
+        assertEquals(".DOC", cms.byId("pages", pageId).path("layout").get(0).path("groups").get(0)
+                .path("documents").get(0).path("name").asText(), "предпросмотр ничего не меняет");
+
+        uploader(cms).fixGenericNames(List.of(E), true);
+
+        JsonNode docs = cms.byId("pages", pageId).path("layout").get(0).path("groups").get(0).path("documents");
+        assertEquals("Заявление о согласии баллотироваться", docs.get(0).path("name").asText());
+        assertEquals("published", cms.byId("pages", pageId).path("_status").asText());
+        assertEquals("Заявление о согласии баллотироваться", cms.byId("media", media).path("alt").asText(), "alt исправлен");
+    }
+
+    @Test
     void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
         CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
                 project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));

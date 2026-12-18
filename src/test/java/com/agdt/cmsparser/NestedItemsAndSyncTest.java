@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NestedItemsAndSyncTest {
 
@@ -49,6 +50,48 @@ class NestedItemsAndSyncTest {
         assertEquals("", docs.get(0).subItemTitle());
         assertEquals("Презентация", docs.get(2).itemTitle());
         assertEquals("Презентация \"Выборы депутатов\"", docs.get(2).subItemTitle());
+    }
+
+    @Test
+    void genericLinkTextsGetTitleFromSurroundingParagraph() {
+        String html = """
+                <div class="tab-content">
+                  <div class="event_item_box"><div class="with_hidden_text">Формы документов</div>
+                    <div class="hidden_text">
+                      <p><strong><a href="/uploads/files/podp-list.pdf">ПОДПИСНОЙ ЛИСТ для сбора подписей (2020 г.)</a></strong></p>
+                      <a href="/uploads/files/podp-list.doc">ПОДПИСНОЙ ЛИСТ для сбора подписей (2020 г.)</a>
+                      <p><strong>Формы документов, представляемых в Центральную комиссию:</strong></p>
+                      <p>• ЗАЯВЛЕНИЕ о согласии баллотироваться кандидатом в Президенты
+                         <a href="/uploads/files/appl-reg.doc">.DOC</a> <strong><a href="/uploads/files/appl-reg.pdf">.PDF</a></strong></p>
+                      <p>• ДЕКЛАРАЦИЯ о доходах и имуществе <a href="/uploads/files/decl-form.docx">.DOC</a>
+                         <strong><a href="/uploads/files/Decl-form.pdf">.PDF</a></strong>
+                         <strong><a href="/uploads/files/Decl-form.xlsx">.XLS</a></strong></p>
+                      <p>-------------------------------------------</p>
+                      <p>Анкета кандидата</p>
+                      <p><a href="/uploads/files/anketa.doc">.DOC</a></p>
+                    </div>
+                  </div>
+                </div>""";
+        Document fragment = Jsoup.parse(html, "https://www.rec.gov.by/");
+        RecGovScraper scraper = new RecGovScraper(Set.of("pdf", "doc", "docx", "xlsx"));
+        Map<String, RecGovScraper.DiscoveredDocument> found = new LinkedHashMap<>();
+        RecGovScraper.ElectionInfo election = new RecGovScraper.ElectionInfo("2020", "9 августа", "Президент", E);
+
+        scraper.collectFromAjaxFragment(fragment, election, "Общая информация", found, new HashSet<>());
+
+        List<String> names = found.values().stream().map(RecGovScraper.DiscoveredDocument::linkText).toList();
+        assertEquals(List.of(
+                "ПОДПИСНОЙ ЛИСТ для сбора подписей (2020 г.)",
+                "ПОДПИСНОЙ ЛИСТ для сбора подписей (2020 г.)",
+                "ЗАЯВЛЕНИЕ о согласии баллотироваться кандидатом в Президенты",
+                "ЗАЯВЛЕНИЕ о согласии баллотироваться кандидатом в Президенты",
+                "ДЕКЛАРАЦИЯ о доходах и имуществе",
+                "ДЕКЛАРАЦИЯ о доходах и имуществе",
+                "ДЕКЛАРАЦИЯ о доходах и имуществе",
+                "Анкета кандидата"), names);
+        assertTrue(RecGovScraper.isGenericLinkText(" .PDF "));
+        assertTrue(RecGovScraper.isGenericLinkText("скачать"));
+        assertEquals(false, RecGovScraper.isGenericLinkText("Положение о порядке"));
     }
 
     @Test

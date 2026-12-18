@@ -201,6 +201,75 @@ public class RecGovScraper {
         collectLinksFromContainer(container, null, election, sectionTab, "", discovered, visitedSubpages, true);
     }
 
+    private static final java.util.regex.Pattern GENERIC_LINK_TEXT = java.util.regex.Pattern.compile(
+            "(?iu)^[\\s.(\\[]*(doc|docx|pdf|xls|xlsx|rtf|odt|ods|ppt|pptx|zip|rar|7z|txt|csv|"
+                    + "скачать|загрузить|файл|ссылка|здесь|тут|подробнее|открыть|документ)[\\s.)\\]]*$");
+
+    /**
+     * Текст ссылки — это не название документа, а формат файла или служебное слово («.DOC», «.PDF», «скачать»).
+     */
+    public static boolean isGenericLinkText(String text) {
+        return text == null || text.isBlank() || GENERIC_LINK_TEXT.matcher(text.trim()).matches();
+    }
+
+    /**
+     * Название документа для ссылки. Если у ссылки текст вида «.DOC»/«.PDF», название берётся из текста абзаца
+     * (пункта списка), в котором она стоит — «• ЗАЯВЛЕНИЕ о согласии … .DOC .PDF», — или из предыдущего абзаца.
+     */
+    static String linkTitle(Element link) {
+        String text = cleanText(link);
+        if (!isGenericLinkText(text)) {
+            return text;
+        }
+        String context = contextTitle(link);
+        return context.isEmpty() ? text : context;
+    }
+
+    private static String contextTitle(Element link) {
+        Element block = null;
+        for (Element cur = link.parent(); cur != null; cur = cur.parent()) {
+            if (cur.hasClass("event_item_box")) {
+                break;
+            }
+            if (cur.is("p, li, td, dd, dt, h1, h2, h3, h4, h5, h6, div")) {
+                block = cur;
+                break;
+            }
+        }
+        if (block == null) {
+            return "";
+        }
+        // В большом контейнере со множеством ссылок «свой» текст — это заголовки других документов
+        String own = block.select("a[href]").size() > 6 ? "" : stripMarkers(textWithoutLinks(block));
+        if (own.length() >= 3) {
+            return own;
+        }
+        // Название может стоять отдельным абзацем перед строкой со ссылками
+        Element prev = block.previousElementSibling();
+        for (int i = 0; i < 5 && prev != null; i++, prev = prev.previousElementSibling()) {
+            String t = stripMarkers(textWithoutLinks(prev));
+            if (t.length() >= 3) {
+                return t;
+            }
+            if (!prev.select("a[href]").isEmpty()) {
+                break; // предыдущая строка — уже другой документ
+            }
+        }
+        return "";
+    }
+
+    private static String textWithoutLinks(Element el) {
+        Element copy = el.clone();
+        copy.select("a").remove();
+        return cleanText(copy);
+    }
+
+    /** Убирает маркеры списка, разделители из дефисов и двоеточие в конце. */
+    private static String stripMarkers(String s) {
+        String t = s.replaceAll("^[\\s•·*\\-–—]+", "").replaceAll("[\\s:;,]+$", "").trim();
+        return t.matches("[-–—_=.\\s]*") ? "" : t;
+    }
+
     /**
      * Возвращает ближайший к элементу (включая его самого) блок пункта {@code .event_item_box} или {@code null}.
      */
@@ -258,7 +327,7 @@ public class RecGovScraper {
                         sectionTab,
                         itemTitle,
                         subItemTitle,
-                        cleanText(link)
+                        linkTitle(link)
                 ));
             } else if (allowSubpageFollow && isFollowableInternalPage(absUrl)
                     // Подстраница, на которую ссылаются из разных вкладок, обходится для каждой вкладки отдельно
