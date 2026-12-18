@@ -205,10 +205,21 @@ public class CmsUploader {
         Long pageId = existingCampaign == null ? null : relationId(existingCampaign.get("page"));
 
         String slug = Slugify.slugify(campaign.title()) + "-" + campaign.dates().start().getYear();
+        String foreignPageNote = "";
+        if (pageId != null && api != null) {
+            // В поле «Страница кампании» может стоять общая страница (например, «Общая информация» из «О комиссии»).
+            // Дописывать в неё нельзя: у каждой кампании своя страница с названием выборов.
+            JsonNode linked = api.findById(config.pages(), pageId, 0, true);
+            if (linked == null || !isCampaignPage(linked, campaign.title())) {
+                foreignPageNote = " (вместо привязанной страницы «"
+                        + (linked == null ? "не найдена" : linked.path("title").asText()) + "», id " + pageId + ")";
+                pageId = null;
+            }
+        }
         if (pageId == null && api != null) {
             // Страница могла остаться от прошлого (прерванного) запуска — ищем по нашему слагу
             List<JsonNode> bySlug = api.find(config.pages(), Map.of("where[slug][equals]", slug), 1, 0, true);
-            if (!bySlug.isEmpty()) {
+            if (!bySlug.isEmpty() && isCampaignPage(bySlug.getFirst(), campaign.title())) {
                 pageId = bySlug.getFirst().get("id").asLong();
             }
         }
@@ -260,7 +271,8 @@ public class CmsUploader {
             Path plan = writeDryRun(campaign, slug, existingCampaign, existingPage, pageBody, campaignBody, toUploadNames);
             return new Result(campaign.title(), Outcome.DRY_RUN,
                     (existingCampaign == null ? "кампания будет создана" : "кампания найдена (id " + campaignId + ")")
-                            + (existingPage == null ? ", страница будет создана" : ", страница будет дополнена (id " + pageId + ")")
+                            + (existingPage == null ? ", страница будет создана" + foreignPageNote
+                            : ", страница будет дополнена (id " + pageId + ")")
                             + ", новых файлов: " + toUploadNames.size() + " → план: " + plan.toAbsolutePath(),
                     campaignId, pageId, toAdd.size(), docsAdded, 0);
         }
@@ -273,7 +285,8 @@ public class CmsUploader {
         if (existingCampaign == null) {
             campaignBody.put("page", pageId);
             campaignId = api.create(config.campaigns(), campaignBody).get("id").asLong();
-        } else if (relationId(existingCampaign.get("page")) == null) {
+        } else if (!pageId.equals(relationId(existingCampaign.get("page")))) {
+            // Кампания без страницы или с чужой страницей → привязываем её собственную
             ObjectNode link = mapper.createObjectNode();
             link.put("page", pageId);
             api.update(config.campaigns(), campaignId, link);
@@ -291,7 +304,8 @@ public class CmsUploader {
         registry.save();
 
         return new Result(campaign.title(), existingPage == null && existingCampaign == null ? Outcome.CREATED : Outcome.UPDATED,
-                "блоков: " + toAdd.size() + ", документов: " + docsAdded + ", загружено файлов: " + uploaded,
+                "блоков: " + toAdd.size() + ", документов: " + docsAdded + ", загружено файлов: " + uploaded
+                        + (foreignPageNote.isEmpty() ? "" : ", создана своя страница" + foreignPageNote),
                 campaignId, pageId, toAdd.size(), docsAdded, uploaded);
     }
 
@@ -486,6 +500,20 @@ public class CmsUploader {
     }
 
     // ------------------------------------------------------------------ утилиты
+
+    /**
+     * Страница принадлежит кампании, только если её заголовок — название выборов
+     * (допускается дополнение после него, например дата: «Выборы Президента Республики Беларусь 26.01.2025»).
+     */
+    static boolean isCampaignPage(JsonNode page, String campaignTitle) {
+        String pageTitle = normalizeTitle(page.path("title").asText(""));
+        String title = normalizeTitle(campaignTitle);
+        return !title.isEmpty() && (pageTitle.equals(title) || pageTitle.startsWith(title + " "));
+    }
+
+    private static String normalizeTitle(String s) {
+        return clean(s).toLowerCase(Locale.ROOT).replace('ё', 'е');
+    }
 
     private static Long relationId(JsonNode rel) {
         if (rel == null || rel.isNull() || rel.isMissingNode()) {

@@ -127,6 +127,32 @@ class CmsUploaderTest {
     }
 
     @Test
+    void campaignLinkedToGeneralPageGetsItsOwnPageAndGeneralPageIsUntouched() throws Exception {
+        long generalId = cms.insert("pages", """
+                {"title":"Общая информация","pageHero":{"variant":"banner","breadcrumbs":[{"label":"О комиссии"}]},
+                 "anchorNav":[{"anchor":"cammon-info","label":"Общая информация"}],
+                 "layout":[{"blockType":"quote"},{"blockType":"text"},{"blockType":"video"}],
+                 "_status":"published"}""");
+        String generalBefore = cms.byId("pages", generalId).toString();
+        long campaignId = cms.insert("election-campaigns", """
+                {"title":"%s","date":"2012-09-23T12:00:00.000Z","page":%d}""".formatted(TITLE, generalId));
+
+        CmsUploader.Result r = uploader(cms).upload(E, false);
+
+        assertEquals(CmsUploader.Outcome.UPDATED, r.outcome(), r.message());
+        assertEquals(generalBefore, cms.byId("pages", generalId).toString(), "общая страница не изменена");
+        assertEquals(2, cms.all("pages").size());
+        JsonNode own = cms.byId("pages", r.pageId());
+        assertEquals(TITLE, own.path("title").asText(), "страница названа как выборы");
+        assertEquals("none", own.path("pageHero").path("variant").asText(), "без шапки");
+        assertEquals(0, own.path("pageHero").path("breadcrumbs").size(), "без хлебных крошек");
+        assertTrue(java.util.stream.StreamSupport.stream(own.path("layout").spliterator(), false)
+                .allMatch(b -> b.path("blockType").asText().equals("documentList")), "только блоки документов");
+        assertEquals(r.pageId(), cms.byId("election-campaigns", campaignId).path("page").asLong(), "кампания перепривязана");
+        assertEquals(1, cms.all("election-campaigns").size());
+    }
+
+    @Test
     void offlineDryRunWritesPlanAndChangesNothing() throws Exception {
         CmsUploader offline = new CmsUploader(config, null, registry, files, TabMapping.defaults(),
                 project.resolve("dry"), new PrintStream(new ByteArrayOutputStream()), LocalDate.of(2026, 12, 18));
